@@ -43,6 +43,24 @@ Examples from real scans:
 
 ---
 
+## One-Prompt Agent Setup
+
+Paste this into your coding agent (`agy`, Claude Code, OpenCode, Cursor, etc.) and let it set up everything for you:
+
+````text
+Set up `nazar` from https://github.com/buildswithshariq/nazar:
+1. Clone the repo into a permanent folder (e.g. `~/tools/nazar`) if not already cloned.
+2. Check prerequisites: Blood `0.0.27` (install from https://github.com/anomalyco/blood if missing), Clang 16+, and Chrome/Chromium (or Playwright's Chromium cache).
+3. Inside the repo, run `blood check && blood test && blood build -o ./nazar`.
+4. Register the built binary as a stdio MCP server named `nazar` with arg `mcp`:
+   - For `agy` CLI: run `agy mcp add nazar <ABSOLUTE_PATH_TO_nazar> mcp` and verify with `agy mcp list`.
+   - For other MCP clients: add `{"mcpServers":{"nazar":{"command":"<ABSOLUTE_PATH_TO_nazar>","args":["mcp"]}}}` to the MCP config.
+5. Verify the binary works by running `<ABSOLUTE_PATH_TO_nazar> help` and a quick check on a simple `data:text/html` URL with `--json`.
+6. Tell me the installed path and remind me to restart the agent session so the 8 `nazar_*` MCP tools load.
+````
+
+---
+
 ## Requirements & Build
 
 - [Blood](https://github.com/anomalyco/blood) (`v0.0.27`, pinned in `package.blood`)

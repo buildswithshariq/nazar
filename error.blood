@@ -1,0 +1,35 @@
+/// Error types and readable messages for nazar.
+namespace nazar
+
+/// Structured error returned by Chrome launching, CDP calls, and capture operations.
+@derive(std.Eq, std.Show)
+pub enum NazarError {
+    ChromeNotFound { why: str },
+    LaunchFailed { why: str },
+    CdpError { method: str, message: str },
+    TransportError { why: str },
+    InvalidUrl { url: str },
+    Io { message: str },
+    Json { message: str },
+    Timeout { what: str },
+}
+
+/// Converts a `NazarError` into a short single-line message for CLI or JSON output.
+pub fn describe_error(err: NazarError) -> str {
+    match err {
+        .ChromeNotFound { why } => "chrome not found: $why",
+        .LaunchFailed { why } => "chrome launch failed: $why",
+        .CdpError { method, message } => "cdp error in $method: $message",
+        .TransportError { why } => "cdp transport error: $why",
+        .InvalidUrl { url } => "invalid url: $url",
+        .Io { message } => "io error: $message",
+        .Json { message } => "json error: $message",
+        .Timeout { what } => "timeout: $what",
+    }
+}
+
+/// Wraps a `std.sys.IoError` as a `NazarError.Io`.
+pub fn io_error(context: str, err: std.sys.IoError) -> NazarError {
+    let kind_s = std.text.show(err.kind)
+    NazarError.Io { message: "$context: $kind_s (${err.path})" }
+}

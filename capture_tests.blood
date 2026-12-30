@@ -1,0 +1,111 @@
+/// Unit and end-to-end tests for Step 1 (Chrome launch, CDP, desktop & mobile screenshots).
+namespace nazar
+
+/// Reads a big-endian u32 from 4 bytes starting at `at`.
+priv fn read_u32_be(bytes: [u8], at: u64) -> u32 {
+    (bytes[at].to_u32() << 24)
+        | (bytes[at + 1].to_u32() << 16)
+        | (bytes[at + 2].to_u32() << 8)
+        | bytes[at + 3].to_u32()
+}
+
+/// Checks the 8-byte PNG signature and returns `(width, height)` from the IHDR chunk.
+priv fn png_dimensions(bytes: [u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 {
+        return .None
+    }
+    if bytes[0] != 137 || bytes[1] != 80 || bytes[2] != 78 || bytes[3] != 71
+        || bytes[4] != 13 || bytes[5] != 10 || bytes[6] != 26 || bytes[7] != 10 {
+        return .None
+    }
+    .Some((read_u32_be(bytes, 16), read_u32_be(bytes, 20)))
+}
+
+test "parses DevTools WebSocket URL from Chrome stderr" {
+    let stderr = "[123:123:WARNING] noisy warning\nDevTools listening on ws://127.0.0.1:41234/devtools/browser/abc-123\nmore text\n"
+    let got = parse_ws_url_from_stderr(stderr)
+    assert got == .Some("ws://127.0.0.1:41234/devtools/browser/abc-123")
+    assert parse_ws_url_from_stderr("no url here") == .None
+    assert parse_ws_url_from_stderr("DevTools listening on http://127.0.0.1:9222") == .None
+}
+
+test "builds CDP command JSON with and without sessionId" {
+    let no_sid = build_command_json(1, "Target.createTarget", "{\"url\":\"about:blank\"}", .None)
+    assert no_sid == "{\"id\":1,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"about:blank\"}}"
+    let with_sid = build_command_json(2, "Page.enable", "{}", .Some("sess-9"))
+    assert with_sid == "{\"id\":2,\"method\":\"Page.enable\",\"params\":{},\"sessionId\":\"sess-9\"}"
+}
+
+test "parses CDP result strings, errors, and events" {
+    assert extract_result_str("{\"id\":1,\"result\":{\"targetId\":\"t-42\"}}", "targetId")? == "t-42"
+    assert extract_error_msg("{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"No target\"}}") == .Some("No target")
+    assert extract_error_msg("{\"id\":1,\"result\":{}}") == .None
+    let ev = "{\"method\":\"Page.loadEventFired\",\"params\":{\"timestamp\":1.5},\"sessionId\":\"s1\"}"
+    assert event_matches(ev, "Page.loadEventFired", .Some("s1"))
+    assert !event_matches(ev, "Page.loadEventFired", .Some("s2"))
+    assert !event_matches(ev, "Runtime.consoleAPICalled", .Some("s1"))
+}
+
+test "validates capture URL schemes" {
+    validate_capture_url("http://localhost:3000")?
+    validate_capture_url("https://example.com")?
+    validate_capture_url("file:///tmp/index.html")?
+    validate_capture_url("data:text/html,<h1>hi</h1>")?
+    let bad = try {
+        validate_capture_url("javascript:alert(1)")?
+        false
+    } catch {
+        NazarError.InvalidUrl { .. } => true,
+        err => fail err,
+    }
+    assert bad
+}
+
+test "rejects missing explicit Chrome binary" {
+    provide { std.sys.Host } {
+        let missing = try {
+            let _ = find_chrome(.Some("/nonexistent/chrome-binary"))?
+            false
+        } catch {
+            NazarError.ChromeNotFound { .. } => true,
+            err => fail err,
+        }
+        assert missing
+    }
+}
+
+test "captures desktop 1440px and mobile 390px PNG screenshots from headless Chrome" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("nazar-step1-")?
+        defer {
+            let closed = try {
+                tmp.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = closed
+        }
+        let out_dir = tmp.path()
+        let html = "data:text/html,<html><body style='margin:0;background:#111;color:#fff;font-family:sans-serif'><h1 style='padding:24px'>Nazar Step 1</h1></body></html>"
+        let opts = ChromeOptions {
+            bin: .None,
+            visible: false,
+            profile_dir: .None,
+            timeout_ms: 15_000,
+        }
+        let result = capture_url(html, out_dir, false, opts)?
+        assert result.desktop_bytes > 100
+        assert result.mobile_bytes > 100
+        let desktop_data = std.sys.Fs.read(result.desktop_path)?
+        let mobile_data = std.sys.Fs.read(result.mobile_path)?
+        assert png_dimensions(desktop_data.view_of()) == .Some((1440, 900))
+        assert png_dimensions(mobile_data.view_of()) == .Some((390, 844))
+    }
+}
+
+test "clamps wait_ms to safe range" {
+    assert clamp_wait_ms(0) == 0
+    assert clamp_wait_ms(1500) == 1500
+    assert clamp_wait_ms(99_999) == 30_000
+}

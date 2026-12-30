@@ -1,0 +1,368 @@
+/// Unified CLI entrypoint for `nazar` — visual eyes for coding agents (`agy` CLI & MCP).
+namespace nazar
+
+priv const HELP_TEXT: str = """
+nazar — visual eyes for coding agents
+
+Usage:
+  nazar capture <url> [-o DIR] [--wait-ms MS] [--wait-idle] [--wait-for SEL] [--wait-text-gone TXT]
+                [--actions JSON] [--viewports 390,768,1280,1440] [--enable-webgl]
+                [--ignore-401] [--ignore-domain HOST]... [--visible] [--chrome PATH]
+                [--full-page] [--fail-on-issues] [--json]
+  nazar check   <url> [--wait-ms MS] [--wait-idle] [--wait-for SEL] [--wait-text-gone TXT]
+                [--actions JSON] [--viewports 390,768,1280,1440] [--enable-webgl]
+                [--ignore-401] [--ignore-domain HOST]... [--visible] [--chrome PATH]
+                [--fail-on-issues] [--json]
+  nazar scan    <url> [--max-pages N] [--delay-ms MS] [--wait-ms MS] [--wait-idle]
+                [--enable-webgl] [--ignore-401] [--ignore-domain HOST]...
+                [-o DIR] [--full-page] [--chrome PATH] [--json]
+  nazar diff    <before.png> <after.png> [-o diff.png] [--tolerance N] [--json]
+  nazar live    <localhost-url> [-o DIR] [--watch DIR] [--split] [--enable-webgl] [--headless] [--chrome PATH]
+  nazar status  [-o DIR] [--json]
+  nazar feedback [-o DIR] [--json]
+  nazar reload  [-o DIR] [--signal] [--chrome PATH] [--json]
+  nazar decide  <id> (--approve | --reject) [--note TEXT] [-o DIR] [--json]
+  nazar mcp
+  nazar help
+
+Tip: Passing a bare URL (`nazar <url>`) runs `capture`.
+"""
+
+/// Writes text to stdout, wrapping `IoError` as `NazarError`.
+priv fn write_line(text: str) needs { std.sys.Stdio } fails { NazarError } {
+    try {
+        std.sys.Stdio.write_out("$text\n")?
+    } catch {
+        err => fail io_error("write stdout", err),
+    }
+}
+
+/// Reads the value following flag `i` in `args`, failing cleanly if missing.
+priv fn require_flag_value(args: [str], i: u64, flag: str) -> str fails { NazarError } {
+    if i + 1 >= args.len() {
+        fail NazarError.InvalidUrl { url: "missing value for $flag" }
+    }
+    args[i + 1].clone()
+}
+
+/// Parses a non-negative u64 flag value.
+priv fn parse_u64_flag(raw: str, flag: str) -> u64 fails { NazarError } {
+    try { std.num.parse_u64(raw)? } catch {
+        std.Malformed { .. } => fail NazarError.Json { message: "invalid number for $flag: $raw" },
+        std.Overflow { .. } => fail NazarError.Json { message: "number out of range for $flag: $raw" },
+    }
+}
+
+/// Dispatches parsed raw CLI args across all nazar subcommands and returns process exit code.
+pub fn dispatch_cli(args: [str]) -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, tls.Tls }
+    fails { NazarError } {
+    if args.len() == 0 {
+        write_line(HELP_TEXT)?
+        return 0
+    }
+    let first = args[0]
+    if first == "help" || first == "-h" || first == "--help" {
+        write_line(HELP_TEXT)?
+        return 0
+    }
+    if first == "mcp" {
+        run_mcp_server()?
+        return 0
+    }
+
+    let cmd = first.clone()
+    let start_idx: u64 = 1
+    if first.starts_with("http://")
+        || first.starts_with("https://")
+        || first.starts_with("file://")
+        || first.starts_with("data:") {
+        cmd = "capture"
+        start_idx = 0
+    }
+
+    let positionals: Vec<str> = []
+    let out_dir = ""
+    let chrome_bin = ""
+    let visible = false
+    let headless = false
+    let enable_webgl = false
+    let full_page = false
+    let as_json = false
+    let signal_only = false
+    let wait_idle = false
+    let fail_on_issues = false
+    let split_view = false
+    let ignore_401 = false
+    let ignore_domains: Vec<str> = []
+    let wait_for = ""
+    let wait_text_gone = ""
+    let actions_raw = ""
+    let viewports_raw = ""
+    let watch_dir = ""
+    let max_pages: u64 = 20
+    let delay_ms: u64 = 500
+    let wait_ms: u64 = DEFAULT_WAIT_MS
+    let tolerance: u64 = 2
+    let decision = ""
+    let note = ""
+
+    let i: u64 = start_idx
+    loop {
+        if i >= args.len() {
+            break
+        }
+        let tok = args[i]
+        if tok == "-o" || tok == "--out" {
+            out_dir = require_flag_value(args, i, tok)?
+            i += 2
+        } else if tok == "--chrome" {
+            chrome_bin = require_flag_value(args, i, tok)?
+            i += 2
+        } else if tok == "--max-pages" {
+            max_pages = parse_u64_flag(require_flag_value(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--delay-ms" {
+            delay_ms = parse_u64_flag(require_flag_value(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--wait-ms" {
+            wait_ms = parse_u64_flag(require_flag_value(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--tolerance" {
+            tolerance = parse_u64_flag(require_flag_value(args, i, tok)?, tok)?
+            i += 2
+        } else if tok == "--wait-for" {
+            wait_for = require_flag_value(args, i, tok)?
+            i += 2
+        } else if tok == "--wait-text-gone" {
+            wait_text_gone = require_flag_value(args, i, tok)?
+            i += 2
+        } else if tok == "--actions" {
+            actions_raw = require_flag_value(args, i, tok)?
+            i += 2
+        } else if tok == "--viewports" {
+            viewports_raw = require_flag_value(args, i, tok)?
+            i += 2
+        } else if tok == "--watch" {
+            watch_dir = require_flag_value(args, i, tok)?
+            i += 2
+        } else if tok == "--ignore-domain" {
+            ignore_domains.push(require_flag_value(args, i, tok)?)
+            i += 2
+        } else if tok == "--note" {
+            note = require_flag_value(args, i, tok)?
+            i += 2
+        } else if tok == "--visible" {
+            visible = true
+            i += 1
+        } else if tok == "--headless" {
+            headless = true
+            i += 1
+        } else if tok == "--enable-webgl" {
+            enable_webgl = true
+            i += 1
+        } else if tok == "--wait-idle" {
+            wait_idle = true
+            i += 1
+        } else if tok == "--fail-on-issues" {
+            fail_on_issues = true
+            i += 1
+        } else if tok == "--split" {
+            split_view = true
+            i += 1
+        } else if tok == "--ignore-401" {
+            ignore_401 = true
+            i += 1
+        } else if tok == "--full-page" {
+            full_page = true
+            i += 1
+        } else if tok == "--json" {
+            as_json = true
+            i += 1
+        } else if tok == "--signal" {
+            signal_only = true
+            i += 1
+        } else if tok == "--approve" {
+            decision = "approved"
+            i += 1
+        } else if tok == "--reject" {
+            decision = "rejected"
+            i += 1
+        } else {
+            positionals.push(tok.clone())
+            i += 1
+        }
+    }
+
+    let bin_opt: Option<str> = if chrome_bin.len() > 0 { .Some(chrome_bin) } else { .None }
+    let ignore = merge_ignore(load_ignore_file("."), IgnoreConfig { ignore_401, ignore_domains })
+
+    if cmd == "capture" {
+        if positionals.len() == 0 {
+            fail NazarError.InvalidUrl { url: "missing URL for capture" }
+        }
+        let url = positionals[0]
+        let dir = if out_dir.len() > 0 { out_dir } else { ".nazar/capture" }
+        let opts = CheckOptions {
+            wait_ms,
+            wait_idle,
+            wait_for,
+            wait_text_gone,
+            actions: parse_actions_json(actions_raw)?,
+            viewports: parse_viewports_spec(viewports_raw)?,
+            ignore,
+            chrome: ChromeOptions { bin: bin_opt, visible, enable_webgl, profile_dir: .None, timeout_ms: 15_000 },
+        }
+        let report = capture_and_check_full(url, dir, full_page, opts)?
+        if as_json {
+            write_line(std.json.encode(report))?
+        } else {
+            let ann_line = if report.annotated_mobile_path.len() > 0 {
+                "\n  annotated: ${report.annotated_mobile_path}"
+            } else {
+                ""
+            }
+            write_line(
+                "captured ${report.url}\n  desktop: ${report.desktop_path} (${report.desktop_bytes} bytes)\n  mobile:  ${report.mobile_path} (${report.mobile_bytes} bytes)$ann_line\n${format_checks(report.checks)}",
+            )?
+        }
+        if fail_on_issues && count_issues(report.checks) > 0 { 2 } else { 0 }
+    } else if cmd == "check" {
+        if positionals.len() == 0 {
+            fail NazarError.InvalidUrl { url: "missing URL for check" }
+        }
+        let url = positionals[0]
+        let opts = CheckOptions {
+            wait_ms,
+            wait_idle,
+            wait_for,
+            wait_text_gone,
+            actions: parse_actions_json(actions_raw)?,
+            viewports: parse_viewports_spec(viewports_raw)?,
+            ignore,
+            chrome: ChromeOptions { bin: bin_opt, visible, enable_webgl, profile_dir: .None, timeout_ms: 15_000 },
+        }
+        let checks = check_url_full(url, opts)?
+        if as_json {
+            write_line(std.json.encode(checks))?
+        } else {
+            write_line(format_checks(checks))?
+        }
+        if fail_on_issues && count_issues(checks) > 0 { 2 } else { 0 }
+    } else if cmd == "scan" {
+        if positionals.len() == 0 {
+            fail NazarError.InvalidUrl { url: "missing URL for scan" }
+        }
+        let url = positionals[0]
+        let dir = if out_dir.len() > 0 { out_dir } else { ".nazar/scan" }
+        let chrome = ChromeOptions { bin: bin_opt, visible, enable_webgl, profile_dir: .None, timeout_ms: 15_000 }
+        let report = scan_site(
+            url,
+            ScanOptions { max_pages, delay_ms, wait_ms, wait_idle, out_dir: dir.clone(), full_page, ignore, chrome },
+        )?
+        if as_json {
+            write_line(std.json.encode(report))?
+        } else {
+            write_line(
+                "scanned ${report.pages_scanned} page(s) from ${report.origin} (skipped by robots.txt: ${report.skipped_by_robots})\n  design.json: ${std.path.join(dir, "design.json")}\n  design.md:   ${std.path.join(dir, "design.md")}",
+            )?
+        }
+        0
+    } else if cmd == "diff" {
+        if positionals.len() < 2 {
+            fail NazarError.Json { message: "usage: nazar diff <before.png> <after.png> [-o diff.png] [--tolerance N] [--json]" }
+        }
+        let tol: u8 = if tolerance > 255 { 255 } else { tolerance.to_u8() }
+        let diff_report = diff_png_files(positionals[0], positionals[1], out_dir, tol)?
+        if as_json {
+            write_line(std.json.encode(diff_report))?
+        } else {
+            write_line(
+                "diff ${diff_report.width}x${diff_report.height}: ${diff_report.mismatched_pixels}/${diff_report.total_pixels} pixels changed (${diff_report.changed_percent}%), max_delta=${diff_report.max_delta}",
+            )?
+        }
+        0
+    } else if cmd == "live" {
+        if positionals.len() == 0 {
+            fail NazarError.InvalidUrl { url: "missing localhost URL for live mode" }
+        }
+        let url = positionals[0]
+        let dir = if out_dir.len() > 0 { out_dir } else { ".nazar/live" }
+        let show_window = !headless
+        let opts = ChromeOptions { bin: bin_opt, visible: show_window, enable_webgl, profile_dir: .None, timeout_ms: 15_000 }
+        let items = run_live_session_with_options(url, dir, opts, 0, watch_dir, split_view)?
+        if as_json {
+            write_line(std.json.encode(items))?
+        } else {
+            write_line("live session ended (${items.len()} feedback item(s) saved)")?
+        }
+        0
+    } else if cmd == "status" {
+        let dir = if out_dir.len() > 0 { out_dir } else { ".nazar/live" }
+        let st = live_status(dir)?
+        if as_json {
+            write_line(std.json.encode(st))?
+        } else {
+            write_line(
+                "live status ($dir): total=${st.total}, pending=${st.pending}, ready=${st.ready_for_review}, approved=${st.approved}, rejected=${st.rejected}, reload_requested=${st.reload_requested}",
+            )?
+        }
+        0
+    } else if cmd == "feedback" {
+        let dir = if out_dir.len() > 0 { out_dir } else { ".nazar/live" }
+        let items = load_feedback(dir)?
+        if as_json {
+            write_line(std.json.encode(items))?
+        } else if items.len() == 0 {
+            write_line("no feedback items in $dir")?
+        } else {
+            for item in items {
+                write_line("${item.id} [${item.status}] (${item.viewport}) ${item.selector}: ${item.comment}")?
+            }
+        }
+        0
+    } else if cmd == "reload" {
+        let dir = if out_dir.len() > 0 { out_dir } else { ".nazar/live" }
+        if signal_only {
+            request_reload(dir)?
+            write_line("reload requested in $dir")?
+        } else {
+            let opts = ChromeOptions { bin: bin_opt, visible: false, enable_webgl, profile_dir: .None, timeout_ms: 15_000 }
+            let items = capture_after_screenshots(dir, opts)?
+            if as_json {
+                write_line(std.json.encode(items))?
+            } else {
+                write_line("reloaded ${items.len()} feedback item(s) with after + diff screenshots")?
+            }
+        }
+        0
+    } else if cmd == "decide" {
+        if positionals.len() == 0 || decision.len() == 0 {
+            fail NazarError.Json { message: "usage: nazar decide <id> (--approve | --reject) [--note TEXT] [-o DIR]" }
+        }
+        let dir = if out_dir.len() > 0 { out_dir } else { ".nazar/live" }
+        let updated = decide_feedback(dir, positionals[0], decision, note)?
+        if as_json {
+            write_line(std.json.encode(updated))?
+        } else {
+            write_line("${updated.id} -> ${updated.status}")?
+        }
+        0
+    } else {
+        fail NazarError.Json { message: "unknown command '$cmd' (run 'nazar help')" }
+    }
+}
+
+/// Program entry: provides host + loopback WebSocket layers (TLS disabled) and dispatches CLI.
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        try {
+            dispatch_cli(std.os.args())?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("error: ${describe_error(err)}")
+                1
+            },
+        }
+    }
+}

@@ -1,0 +1,79 @@
+/// Tests for Step 5: MCP catalog, `initialize`, `tools/list`, and `tools/call` dispatch.
+namespace nazar
+
+test "MCP catalog registers all 8 nazar tools" {
+    let catalog = build_mcp_catalog()?
+    let tools = catalog.tools()
+    assert tools.len() == 8
+    assert tools[0].name == "nazar_capture"
+    assert tools[1].name == "nazar_check"
+    assert tools[2].name == "nazar_scan"
+    assert tools[3].name == "nazar_diff"
+    assert tools[4].name == "nazar_live_status"
+    assert tools[5].name == "nazar_live_feedback"
+    assert tools[6].name == "nazar_live_reload"
+    assert tools[7].name == "nazar_live_decide"
+}
+
+test "MCP session handles initialize and tools/list JSON-RPC messages" {
+    let session = new_mcp_session()?
+    let init_msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"agy\",\"version\":\"1.0\"}}}"
+    let _ = session.feed(std.bytes.of_str(init_msg))
+    let out1 = session.take_outbound()
+    assert out1.len() == 1
+    let init_reply = out1[0].bytes.to_str()?
+    assert init_reply.contains("\"name\":\"nazar\"")
+
+    let notif = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let _ = session.feed(std.bytes.of_str(notif))
+
+    let list_msg = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+    let _ = session.feed(std.bytes.of_str(list_msg))
+    let out2 = session.take_outbound()
+    assert out2.len() == 1
+    let list_reply = out2[0].bytes.to_str()?
+    assert list_reply.contains("nazar_capture")
+    assert list_reply.contains("nazar_check")
+    assert list_reply.contains("nazar_scan")
+    assert list_reply.contains("nazar_diff")
+    assert list_reply.contains("nazar_live_status")
+    assert list_reply.contains("nazar_live_feedback")
+    assert list_reply.contains("nazar_live_reload")
+    assert list_reply.contains("nazar_live_decide")
+}
+
+test "MCP tool dispatch reads feedback, decides, and surfaces errors cleanly" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("nazar-mcp-")?
+        defer try { tmp.close()? } catch { std.sys.IoError { .. } => () }
+        let out_dir = tmp.path()
+
+        let _ = add_feedback_item(
+            out_dir,
+            "http://localhost:3000",
+            "#hero",
+            "section",
+            0,
+            0,
+            1440,
+            400,
+            "desktop",
+            "Tighten top spacing",
+            "/tmp/before.png",
+            0,
+        )?
+
+        let read_args = "{\"out_dir\":${json_quote(out_dir)}}"
+        let read_res = handle_mcp_tool_call("nazar_live_feedback", read_args)
+        assert !read_res.is_error()
+
+        let decide_args = "{\"out_dir\":${json_quote(out_dir)},\"id\":\"fb-1\",\"status\":\"approved\",\"note\":\"looks good\"}"
+        let decide_res = handle_mcp_tool_call("nazar_live_decide", decide_args)
+        assert !decide_res.is_error()
+        let items = load_feedback(out_dir)?
+        assert items[0].status == "approved"
+
+        let unknown_res = handle_mcp_tool_call("does_not_exist", "{}")
+        assert unknown_res.is_error()
+    }
+}

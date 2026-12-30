@@ -1,0 +1,280 @@
+/// Finds, launches, and cleanly stops headless or visible Chrome/Chromium.
+namespace nazar
+
+/// Options controlling how Chrome is located and started.
+pub struct ChromeOptions {
+    pub bin: Option<str> = .None,
+    pub visible: bool = false,
+    pub enable_webgl: bool = false,
+    pub profile_dir: Option<str> = .None,
+    pub timeout_ms: u64 = 15_000,
+}
+
+/// Duplicates `ChromeOptions` without requiring callers to `move` it.
+pub fn clone_chrome_options(o: ChromeOptions) -> ChromeOptions {
+    ChromeOptions {
+        bin: o.bin.clone(),
+        visible: o.visible,
+        enable_webgl: o.enable_webgl,
+        profile_dir: o.profile_dir.clone(),
+        timeout_ms: o.timeout_ms,
+    }
+}
+
+/// A running Chrome process paired with its DevTools WebSocket URL and profile path.
+pub struct ChromeSession {
+    pub child: std.sys.IoChild,
+    pub ws_url: str,
+    pub profile_dir: str,
+    pub owns_profile: bool,
+}
+
+/// Extracts `ws://...` from Chrome's stderr line `DevTools listening on ws://...`.
+pub fn parse_ws_url_from_stderr(text: str) -> Option<str> {
+    let marker = "DevTools listening on "
+    let start = try { text.find(marker)? } catch { NotFound {} => return .None }
+    let after = start + marker.len()
+    let tail = text[after..text.len()]
+    let line_end = match try { tail.find("\n")? } catch { NotFound {} => tail.len() } {
+        n => n,
+    }
+    let candidate = tail[0..line_end].trim()
+    if candidate.starts_with("ws://") {
+        .Some(candidate)
+    } else {
+        .None
+    }
+}
+
+/// Checks if a file exists without failing on permission/missing errors.
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+/// Looks for a Playwright-installed Chromium binary under `$HOME/.cache/ms-playwright`.
+///
+/// When `prefer_headless_shell` is true, checks `chromium_headless_shell-*` first because it
+/// avoids full-browser D-Bus/network-service stalls in WSL2 headless environments.
+priv fn find_playwright_chrome(prefer_headless_shell: bool) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? return .None
+    let root = std.path.join(home, ".cache/ms-playwright")
+    if !file_exists(root) {
+        return .None
+    }
+    let entries = try { std.sys.Fs.list(root)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if prefer_headless_shell {
+        for entry in entries {
+            if entry.name.starts_with("chromium_headless_shell-") {
+                let candidate = std.path.join(root, "${entry.name}/chrome-headless-shell-linux64/chrome-headless-shell")
+                if file_exists(candidate) {
+                    return .Some(candidate)
+                }
+            }
+        }
+    }
+    for entry in entries {
+        if entry.name.starts_with("chromium-") {
+            let candidate = std.path.join(root, "${entry.name}/chrome-linux64/chrome")
+            if file_exists(candidate) {
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+/// Locates a usable Chrome or Chromium binary on Linux.
+///
+/// Order: explicit `override_bin`, `$NAZAR_CHROME`, Playwright Chromium cache,
+/// then standard system paths.
+pub fn find_chrome(override_bin: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } fails { NazarError } {
+    find_chrome_for_mode(override_bin, false)?
+}
+
+/// Locates a usable Chrome or Chromium binary, preferring `chrome-headless-shell` when headless.
+pub fn find_chrome_for_mode(override_bin: Option<str>, visible: bool) -> str needs { std.sys.Env, std.sys.Fs } fails { NazarError } {
+    if override_bin is .Some(explicit) {
+        if file_exists(explicit) {
+            return explicit.clone()
+        }
+        fail NazarError.ChromeNotFound { why: "explicit path does not exist: $explicit" }
+    }
+    if std.sys.Env.var("NAZAR_CHROME") is .Some(env_bin) {
+        if env_bin.len() > 0 && file_exists(env_bin) {
+            return env_bin
+        }
+    }
+    if find_playwright_chrome(!visible) is .Some(pw) {
+        return pw
+    }
+    let candidates: Vec<str> = [
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/snap/bin/chromium",
+    ]
+    for path in candidates {
+        if file_exists(path) {
+            return path.clone()
+        }
+    }
+    fail NazarError.ChromeNotFound {
+        why: "install Chromium/Chrome or pass --chrome PATH (or set NAZAR_CHROME)",
+    }
+}
+
+/// Builds a fresh temporary Chrome profile directory path.
+priv fn make_temp_profile() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { NazarError } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let path = std.path.join(base, "nazar-chrome-$pid-$now")
+    try {
+        std.sys.Fs.make_dir_all(path)?
+    } catch {
+        err => fail io_error("create temp profile dir", err),
+    }
+    path
+}
+
+/// Removes a Chrome profile directory, ignoring cleanup errors.
+priv fn remove_profile_quiet(path: str) needs { std.sys.Fs } {
+    let res = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let _ = res
+}
+
+/// Launches Chrome with remote debugging enabled and returns its CDP WebSocket URL.
+pub fn launch_chrome(opts: ChromeOptions) -> ChromeSession
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { NazarError } {
+    let bin = find_chrome_for_mode(opts.bin, opts.visible)?
+    let is_headless_shell = bin.contains("headless-shell")
+    let owns_profile = opts.profile_dir.is_none()
+    let profile_dir = match opts.profile_dir {
+        .Some(p) => {
+            try {
+                std.sys.Fs.make_dir_all(p)?
+            } catch {
+                err => fail io_error("create profile dir", err),
+            }
+            p.clone()
+        },
+        .None => make_temp_profile()?,
+    }
+    let cmd = std.sys.command(bin)
+    if !opts.visible && !is_headless_shell {
+        std.sys.arg(mut cmd, "--headless=new")
+    }
+    std.sys.arg(mut cmd, "--no-sandbox")
+    if opts.enable_webgl {
+        std.sys.arg(mut cmd, "--use-gl=angle")
+        std.sys.arg(mut cmd, "--use-angle=swiftshader-webgl")
+        std.sys.arg(mut cmd, "--enable-unsafe-swiftshader")
+        std.sys.arg(mut cmd, "--ignore-gpu-blocklist")
+    } else {
+        std.sys.arg(mut cmd, "--disable-gpu")
+    }
+    std.sys.arg(mut cmd, "--disable-dev-shm-usage")
+    std.sys.arg(mut cmd, "--no-first-run")
+    std.sys.arg(mut cmd, "--no-default-browser-check")
+    std.sys.arg(mut cmd, "--disable-background-networking")
+    std.sys.arg(mut cmd, "--disable-sync")
+    std.sys.arg(mut cmd, "--remote-debugging-port=0")
+    std.sys.arg(mut cmd, "--user-data-dir=$profile_dir")
+    std.sys.arg(mut cmd, "about:blank")
+
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, spawn_opts)? } catch {
+        err => {
+            if owns_profile {
+                remove_profile_quiet(profile_dir)
+            }
+            fail NazarError.LaunchFailed { why: std.text.show(err.kind) }
+        },
+    }
+
+    let deadline_ns = std.sys.Clock.now() + (opts.timeout_ms * 1_000_000)
+    let buf = std.bytes.Bytes.new()
+    let ws_res: Result<str, NazarError> = try {
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= deadline_ns {
+                fail NazarError.Timeout { what: "waiting for Chrome DevTools WebSocket URL" }
+            }
+            let remaining_ns = deadline_ns - now
+            let wait_ns = if remaining_ns > 500_000_000 { 500_000_000 } else { remaining_ns }
+            let n = try { child.read_stderr_within(mut buf, wait_ns)? } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => 0,
+                std.sys.IoError { kind: .WouldBlock, .. } => 0,
+                err => fail NazarError.LaunchFailed { why: "reading Chrome stderr failed: ${std.text.show(err.kind)}" },
+            }
+            let text = std.text.from_utf8_slice(buf.view_of()) catch {
+                std.Malformed { at } => {
+                    let _ = at
+                    ""
+                },
+            }
+            if parse_ws_url_from_stderr(text) is .Some(ws_url) {
+                break Result<str, NazarError>.Ok(ws_url)
+            }
+            // Fallback: Chrome also writes `<port>\n<ws_path>` to `DevToolsActivePort`.
+            let port_file = std.path.join(profile_dir, "DevToolsActivePort")
+            if file_exists(port_file) {
+                let pf = try { std.sys.Fs.read_text(port_file)? } catch {
+                    std.sys.IoError { .. } => "".clone(),
+                    std.Malformed { .. } => "".clone(),
+                }
+                let lines = pf.lines()
+                if lines.len() >= 2 {
+                    let port = lines[0].trim()
+                    let path = lines[1].trim()
+                    if port.len() > 0 && path.starts_with("/") {
+                        break Result<str, NazarError>.Ok("ws://127.0.0.1:$port$path")
+                    }
+                }
+            }
+            if n == 0 {
+                let exited = child.try_wait() catch { std.sys.IoError { .. } => .None }
+                if exited is .Some(_) {
+                    fail NazarError.LaunchFailed { why: "Chrome exited before opening DevTools port: ${text.trim()}" }
+                }
+            }
+        }
+    } catch {
+        err => Result<str, NazarError>.Err(err),
+    }
+
+    match ws_res {
+        .Ok(ws_url) => ChromeSession { child, ws_url, profile_dir, owns_profile },
+        .Err(err) => {
+            child.abort()
+            if owns_profile {
+                remove_profile_quiet(profile_dir)
+            }
+            fail err
+        },
+    }
+}
+
+/// Stops Chrome and removes its temporary profile directory if nazar created it.
+pub fn ChromeSession.close(move s: ChromeSession) needs { std.sys.Process, std.sys.Fs } {
+    s.child.abort()
+    if s.owns_profile {
+        remove_profile_quiet(s.profile_dir)
+    }
+}

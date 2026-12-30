@@ -1,0 +1,348 @@
+/// Pure `robots.txt` parser, matcher, and same-origin URL filter for `nazar scan`.
+namespace nazar
+
+/// Parsed robots.txt rules applicable to `nazar`.
+@derive(std.Eq, std.Show)
+pub struct RobotsRules {
+    pub allow: Vec<str>,
+    pub disallow: Vec<str>,
+    pub crawl_delay_ms: u64,
+}
+
+/// Returns an empty permissive ruleset (used when `robots.txt` is missing or unreachable).
+pub fn empty_robots_rules() -> RobotsRules {
+    RobotsRules {
+        allow: [],
+        disallow: [],
+        crawl_delay_ms: 0,
+    }
+}
+
+/// Parses a decimal seconds string like `"2"` or `"0.5"` into milliseconds.
+priv fn parse_delay_ms(raw: str) -> u64 {
+    let s = raw.trim()
+    if s.len() == 0 {
+        return 0
+    }
+    let val = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return 0 }
+    if val <= 0.0 {
+        return 0
+    }
+    if val > 60.0 {
+        return 60_000
+    }
+    (val * 1000.0).to_u64()
+}
+
+/// Parses `robots.txt` content for `agent` (case-insensitive) plus wildcard `*`.
+///
+/// If specific rules exist for `agent`, those take precedence over `*`.
+pub fn parse_robots_txt(text: str, agent: str) -> RobotsRules {
+    let want = std.text.ascii_lower_str(agent.trim())
+    let star_allow: Vec<str> = []
+    let star_disallow: Vec<str> = []
+    let star_delay: u64 = 0
+    let spec_allow: Vec<str> = []
+    let spec_disallow: Vec<str> = []
+    let spec_delay: u64 = 0
+    let saw_spec = false
+
+    let active_star = false
+    let active_spec = false
+    let in_directives = false
+
+    for raw_line in text.lines() {
+        let no_comment = match try { raw_line.find("#")? } catch { NotFound {} => raw_line.len() } {
+            idx => raw_line[0..idx],
+        }
+        let line = no_comment.trim()
+        if line.len() == 0 {
+            continue
+        }
+        let colon = try { line.find(":")? } catch { NotFound {} => continue }
+        let key = std.text.ascii_lower_str(line[0..colon].trim())
+        let val = line[(colon + 1)..line.len()].trim()
+
+        if key == "user-agent" {
+            if in_directives {
+                active_star = false
+                active_spec = false
+                in_directives = false
+            }
+            let ua = std.text.ascii_lower_str(val)
+            if ua == "*" {
+                active_star = true
+            } else if ua == want || (want.len() > 0 && ua.starts_with(want)) {
+                active_spec = true
+                saw_spec = true
+            }
+        } else if key == "disallow" {
+            in_directives = true
+            if val.len() == 0 {
+                continue
+            }
+            if active_spec {
+                spec_disallow.push(val.clone())
+            }
+            if active_star {
+                star_disallow.push(val.clone())
+            }
+        } else if key == "allow" {
+            in_directives = true
+            if val.len() == 0 {
+                continue
+            }
+            if active_spec {
+                spec_allow.push(val.clone())
+            }
+            if active_star {
+                star_allow.push(val.clone())
+            }
+        } else if key == "crawl-delay" {
+            in_directives = true
+            let ms = parse_delay_ms(val)
+            if active_spec && ms > spec_delay {
+                spec_delay = ms
+            }
+            if active_star && ms > star_delay {
+                star_delay = ms
+            }
+        }
+    }
+
+    if saw_spec {
+        RobotsRules {
+            allow: spec_allow,
+            disallow: spec_disallow,
+            crawl_delay_ms: spec_delay,
+        }
+    } else {
+        RobotsRules {
+            allow: star_allow,
+            disallow: star_disallow,
+            crawl_delay_ms: star_delay,
+        }
+    }
+}
+
+/// Checks whether a robots rule prefix matches `path` (supports simple `*` wildcard and `$` end anchor).
+priv fn robots_pattern_matches(pattern: str, path: str) -> bool {
+    let end_anchor = pattern.ends_with("$")
+    let pat = if end_anchor { pattern[0..(pattern.len() - 1)].clone() } else { pattern.clone() }
+    if pat.contains("*") {
+        let parts = pat.split("*")
+        let pos: u64 = 0
+        for i in 0..parts.len() {
+            let part = parts[i]
+            if part.len() == 0 {
+                continue
+            }
+            if i == 0 {
+                if !path.starts_with(part) {
+                    return false
+                }
+                pos = part.len()
+            } else {
+                let idx = try { path.find_from(part, pos)? } catch { NotFound {} => return false }
+                pos = idx + part.len()
+            }
+        }
+        if end_anchor { pos == path.len() } else { true }
+    } else if end_anchor {
+        path == pat
+    } else {
+        path.starts_with(pat)
+    }
+}
+
+/// Returns `true` if `path` is allowed by `rules` (longest match wins; Allow wins ties).
+pub fn is_path_allowed(rules: RobotsRules, path: str) -> bool {
+    let best_allow: u64 = 0
+    let matched_allow = false
+    for pat in rules.allow {
+        if robots_pattern_matches(pat, path) {
+            if !matched_allow || pat.len() > best_allow {
+                best_allow = pat.len()
+                matched_allow = true
+            }
+        }
+    }
+    let best_disallow: u64 = 0
+    let matched_disallow = false
+    for pat in rules.disallow {
+        if robots_pattern_matches(pat, path) {
+            if !matched_disallow || pat.len() > best_disallow {
+                best_disallow = pat.len()
+                matched_disallow = true
+            }
+        }
+    }
+    if !matched_disallow {
+        return true
+    }
+    if matched_allow && best_allow >= best_disallow {
+        return true
+    }
+    false
+}
+
+/// Returns the origin (`scheme://host[:port]`) of an `http://` or `https://` URL.
+pub fn url_origin(url: str) -> Option<str> {
+    let scheme_len: u64 = if url.starts_with("http://") {
+        7
+    } else if url.starts_with("https://") {
+        8
+    } else {
+        return .None
+    }
+    let rest = url[scheme_len..url.len()]
+    let end_slash = try { rest.find("/")? } catch { NotFound {} => rest.len() }
+    let end_q = try { rest.find("?")? } catch { NotFound {} => rest.len() }
+    let end_h = try { rest.find("#")? } catch { NotFound {} => rest.len() }
+    let end = std.num.min(end_slash, std.num.min(end_q, end_h))
+    if end == 0 {
+        return .None
+    }
+    .Some(url[0..(scheme_len + end)].clone())
+}
+
+/// Extracts the path (and optional query string) from an `http://` or `https://` URL.
+pub fn url_path_and_query(url: str) -> str {
+    let Some(origin) = url_origin(url) else { return "/" }
+    if url.len() <= origin.len() {
+        return "/"
+    }
+    let rest = url[origin.len()..url.len()]
+    let end_h = try { rest.find("#")? } catch { NotFound {} => rest.len() }
+    let pq = rest[0..end_h]
+    if pq.len() == 0 {
+        "/"
+    } else if pq.starts_with("/") {
+        pq.clone()
+    } else {
+        "/$pq"
+    }
+}
+
+/// Strips `#fragment` from a URL string.
+priv fn strip_fragment(url: str) -> str {
+    let idx = try { url.find("#")? } catch { NotFound {} => return url.clone() }
+    url[0..idx].clone()
+}
+
+/// Skips non-HTML assets and auth/logout paths during passive design scanning.
+priv fn is_scannable_path(path_and_query: str) -> bool {
+    let q_idx = try { path_and_query.find("?")? } catch { NotFound {} => path_and_query.len() }
+    let p = std.text.ascii_lower_str(path_and_query[0..q_idx].clone())
+    let blocked_substrings: Vec<str> = [
+        "/logout",
+        "/log-out",
+        "/signout",
+        "/sign-out",
+        "/login",
+        "/log-in",
+        "/signin",
+        "/sign-in",
+        "/auth/",
+        "/oauth/",
+    ]
+    for sub in blocked_substrings {
+        if p.contains(sub) {
+            return false
+        }
+    }
+    let skip_exts: Vec<str> = [
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif",
+        ".css", ".js", ".mjs", ".map", ".woff", ".woff2", ".ttf", ".eot",
+        ".pdf", ".zip", ".tar", ".gz", ".mp4", ".webm", ".mp3", ".wav",
+        ".json", ".xml", ".txt", ".csv",
+    ]
+    for ext in skip_exts {
+        if p.ends_with(ext) {
+            return false
+        }
+    }
+    true
+}
+
+/// Canonicalizes an `http://` or `https://` URL: lowercases scheme/host, drops default
+/// `:80`/`:443` ports, strips `#fragment`, and ensures bare origins end with `/`.
+pub fn canonicalize_url(url: str) -> str {
+    let scheme_len: u64 = if url.starts_with("http://") {
+        7
+    } else if url.starts_with("https://") {
+        8
+    } else {
+        return url.clone()
+    }
+    let scheme = std.text.ascii_lower_str(url[0..scheme_len].clone())
+    let no_frag = strip_fragment(url[scheme_len..url.len()].clone())
+    let end_slash = try { no_frag.find("/")? } catch { NotFound {} => no_frag.len() }
+    let end_q = try { no_frag.find("?")? } catch { NotFound {} => no_frag.len() }
+    let auth_end = std.num.min(end_slash, end_q)
+    let raw_host = std.text.ascii_lower_str(no_frag[0..auth_end].clone())
+    let host = if scheme == "http://" && raw_host.ends_with(":80") {
+        raw_host[0..(raw_host.len() - 3)].clone()
+    } else if scheme == "https://" && raw_host.ends_with(":443") {
+        raw_host[0..(raw_host.len() - 4)].clone()
+    } else {
+        raw_host
+    }
+    let tail = no_frag[auth_end..no_frag.len()]
+    let path_part = if tail.len() == 0 {
+        "/".clone()
+    } else if tail.starts_with("?") {
+        "/$tail"
+    } else {
+        tail.clone()
+    }
+    "$scheme$host$path_part"
+}
+
+/// Resolves and normalizes a discovered `href` relative to `base_url` if it is same-origin and scannable.
+pub fn normalize_same_origin_url(base_url: str, href: str) -> Option<str> {
+    let trimmed = href.trim()
+    if trimmed.len() == 0 || trimmed.starts_with("#") {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(trimmed)
+    if lower.starts_with("mailto:")
+        || lower.starts_with("tel:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("blob:") {
+        return .None
+    }
+    let canon_base = canonicalize_url(base_url)
+    let .Some(base_origin) = url_origin(canon_base) else { return .None }
+    let resolved = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let c = canonicalize_url(trimmed)
+        let .Some(h_origin) = url_origin(c) else { return .None }
+        if std.text.ascii_lower_str(h_origin) != std.text.ascii_lower_str(base_origin) {
+            return .None
+        }
+        c
+    } else if trimmed.starts_with("//") {
+        return .None
+    } else if trimmed.starts_with("/") {
+        canonicalize_url("$base_origin$trimmed")
+    } else {
+        let cur_pq = url_path_and_query(canon_base)
+        let q_idx = try { cur_pq.find("?")? } catch { NotFound {} => cur_pq.len() }
+        let cur_path = cur_pq[0..q_idx]
+        let base_dir = try {
+            let slash = std.path.parent(cur_path)?
+            if slash.ends_with("/") { slash } else { "$slash/" }
+        } catch {
+            NotFound {} => "/",
+        }
+        let clean = strip_fragment(trimmed)
+        let joined = if base_dir == "/" { "/$clean" } else { "$base_dir$clean" }
+        canonicalize_url("$base_origin$joined")
+    }
+    let pq = url_path_and_query(resolved)
+    if !is_scannable_path(pq) {
+        return .None
+    }
+    .Some(resolved)
+}

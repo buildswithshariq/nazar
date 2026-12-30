@@ -1,0 +1,76 @@
+/// Unit and end-to-end tests for Step 2 (console errors, failed requests, overflow, off-screen).
+namespace nazar
+
+test "parses console errors and uncaught exceptions from CDP events" {
+    let events: Vec<str> = [
+        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"args\":[{\"type\":\"string\",\"value\":\"ignored\"}]}}",
+        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"args\":[{\"type\":\"string\",\"value\":\"bad\"},{\"type\":\"number\",\"value\":42}]}}",
+        "{\"method\":\"Runtime.exceptionThrown\",\"params\":{\"exceptionDetails\":{\"text\":\"Uncaught\",\"url\":\"http://localhost/app.js\",\"lineNumber\":12,\"exception\":{\"description\":\"TypeError: x is null\"}}}}",
+    ]
+    let (console_errors, failed_requests) = parse_console_and_network_events(events)
+    assert console_errors.len() == 2
+    assert console_errors[0].level == "error"
+    assert console_errors[0].text == "bad 42"
+    assert console_errors[1].level == "exception"
+    assert console_errors[1].text.contains("TypeError: x is null")
+    assert console_errors[1].line == 12
+    assert failed_requests.len() == 0
+}
+
+test "parses failed network requests and HTTP error responses" {
+    let events: Vec<str> = [
+        "{\"method\":\"Network.requestWillBeSent\",\"params\":{\"requestId\":\"r1\",\"request\":{\"url\":\"http://localhost/missing.js\"}}}",
+        "{\"method\":\"Network.loadingFailed\",\"params\":{\"requestId\":\"r1\",\"errorText\":\"net::ERR_FAILED\",\"type\":\"Script\",\"canceled\":false}}",
+        "{\"method\":\"Network.responseReceived\",\"params\":{\"type\":\"Image\",\"response\":{\"url\":\"http://localhost/ok.png\",\"status\":200,\"statusText\":\"OK\"}}}",
+        "{\"method\":\"Network.responseReceived\",\"params\":{\"type\":\"XHR\",\"response\":{\"url\":\"http://localhost/api/fail\",\"status\":500,\"statusText\":\"Internal Server Error\"}}}",
+    ]
+    let (console_errors, failed_requests) = parse_console_and_network_events(events)
+    assert console_errors.len() == 0
+    assert failed_requests.len() == 2
+    assert failed_requests[0].url == "http://localhost/missing.js"
+    assert failed_requests[0].reason == "net::ERR_FAILED"
+    assert failed_requests[1].status == 500
+    assert failed_requests[1].url == "http://localhost/api/fail"
+}
+
+test "parses viewport overflow and offscreen JSON" {
+    let raw = "{\"inner_width\":390,\"scroll_width\":600,\"has_horizontal_overflow\":true,\"overflow_px\":210,\"offscreen\":[{\"selector\":\"#wide\",\"tag\":\"div\",\"left\":0,\"right\":600,\"width\":600,\"overflow_left\":0,\"overflow_right\":210}]}"
+    let vc = parse_viewport_check("mobile", raw)?
+    assert vc.has_horizontal_overflow
+    assert vc.overflow_px == 210
+    assert vc.offscreen.len() == 1
+    assert vc.offscreen[0].selector == "#wide"
+    assert vc.offscreen[0].overflow_right == 210
+}
+
+test "detects console error, exception, mobile overflow, and offscreen element in Chrome" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let html = "data:text/html,<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='margin:0'><div id='wide' style='width:600px;height:40px;background:red'>w</div><script>console.error('nazar-boom'); setTimeout(function(){ throw new Error('nazar-uncaught'); }, 10);</script></body></html>"
+        let opts = ChromeOptions {
+            bin: .None,
+            visible: false,
+            profile_dir: .None,
+            timeout_ms: 15_000,
+        }
+        let checks = check_url(html, opts)?
+        assert checks.console_errors.len() >= 2
+        assert !checks.desktop.has_horizontal_overflow
+        assert checks.mobile.has_horizontal_overflow
+        assert checks.mobile.overflow_px >= 200
+        assert checks.mobile.offscreen.len() >= 1
+    }
+}
+
+test "clean responsive page reports zero issues" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let html = "data:text/html,<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='margin:0'><div style='max-width:100%;padding:16px'>clean</div></body></html>"
+        let opts = ChromeOptions {
+            bin: .None,
+            visible: false,
+            profile_dir: .None,
+            timeout_ms: 15_000,
+        }
+        let checks = check_url(html, opts)?
+        assert count_issues(checks) == 0
+    }
+}

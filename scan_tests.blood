@@ -1,0 +1,119 @@
+/// Unit and Chrome extraction tests for Step 4 (`robots.txt`, URL filter, design tokens, `design.md`).
+namespace nazar
+
+test "parses robots.txt rules, longest-match Allow, and Crawl-delay" {
+    let txt = """
+# Global rules
+User-agent: *
+Disallow: /private/
+Allow: /private/public
+Crawl-delay: 2
+"""
+    let rules = parse_robots_txt(txt, "nazar")
+    assert rules.crawl_delay_ms == 2000
+    assert is_path_allowed(rules, "/")
+    assert is_path_allowed(rules, "/about")
+    assert !is_path_allowed(rules, "/private/secret")
+    assert is_path_allowed(rules, "/private/public")
+}
+
+test "specific nazar robots group overrides wildcard group" {
+    let txt = """
+User-agent: *
+Disallow: /
+
+User-agent: nazar
+Allow: /
+Disallow: /admin
+Crawl-delay: 0.5
+"""
+    let rules = parse_robots_txt(txt, "nazar")
+    assert rules.crawl_delay_ms == 500
+    assert is_path_allowed(rules, "/docs")
+    assert !is_path_allowed(rules, "/admin/panel")
+}
+
+test "normalizes same-origin links and skips auth/assets/cross-origin" {
+    assert normalize_same_origin_url("https://example.com/docs/intro", "/pricing#pro") == .Some("https://example.com/pricing")
+    assert normalize_same_origin_url("https://example.com/docs/intro", "guide.html") == .Some("https://example.com/docs/guide.html")
+    assert normalize_same_origin_url("https://example.com/", "https://other.com/page") == .None
+    assert normalize_same_origin_url("https://example.com/", "/login") == .None
+    assert normalize_same_origin_url("https://example.com/", "/logout") == .None
+    assert normalize_same_origin_url("https://example.com/", "/logo.png") == .None
+    assert normalize_same_origin_url("https://example.com/", "mailto:hi@example.com") == .None
+    assert normalize_same_origin_url("https://example.com/", "javascript:void(0)") == .None
+}
+
+test "extracts design tokens without copying text or images in Chrome" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let opts = ChromeOptions {
+            bin: .None,
+            visible: false,
+            profile_dir: .None,
+            timeout_ms: 15_000,
+        }
+        let session = launch_chrome(opts)?
+        defer session.close()
+        let cdp = CdpClient.connect(session.ws_url, 15_000)?
+        defer cdp.close()
+        let target_id = cdp.create_target("about:blank", 15_000)?
+        let sid = cdp.attach_to_target(target_id, 15_000)?
+        cdp.enable_page(sid, 15_000)?
+        cdp.enable_runtime(sid, 15_000)?
+        let html = "data:text/html,<html><body style='margin:0;background:rgb(16,24,32);color:white;font-family:Inter,sans-serif'><header style='padding:20px'>SECRET_TEXT_SHOULD_NOT_APPEAR</header><main style='display:grid;grid-template-columns:1fr 1fr;gap:16px;max-width:1200px'><section style='padding:24px'>A</section><section style='padding:24px'>B</section></main></body></html>"
+        cdp.navigate(sid, html, 15_000)?
+        cdp.wait_for_load(sid, 15_000)?
+        std.time.sleep(std.time.millis(150))
+        let raw = cdp.eval_js_str(sid, DESIGN_EXTRACT_JS, 15_000)?
+        assert !raw.contains("SECRET_TEXT_SHOULD_NOT_APPEAR")
+        let extracted = parse_extracted_page(raw)?
+        assert extracted.sections.len() >= 3
+        assert extracted.grid_count >= 1
+        assert extracted.max_container_width == 1200
+        assert extracted.colors.len() >= 1
+        assert extracted.fonts.len() >= 1
+        cdp.close_target(target_id, 15_000)
+    }
+}
+
+test "renders design.md summary" {
+    let page = DesignPage {
+        url: "https://example.com/",
+        path: "/",
+        desktop_screenshot: ".nazar/scan/pages/page-1-desktop.png",
+        mobile_screenshot: ".nazar/scan/pages/page-1-mobile.png",
+        desktop_layout: ViewportCheck { viewport: "desktop", inner_width: 1440, scroll_width: 1440, has_horizontal_overflow: false, overflow_px: 0, offscreen: [] },
+        mobile_layout: ViewportCheck { viewport: "mobile", inner_width: 390, scroll_width: 390, has_horizontal_overflow: false, overflow_px: 0, offscreen: [] },
+        console_errors: [],
+        failed_requests: [],
+        sections: [DesignSection { tag: "header", role: "", y: 0, height: 80, display: "flex", columns: 3 }],
+        colors: [DesignColor { value: "#101820", count: 5 }],
+        fonts: [DesignFont { family: "Inter", size: "16px", weight: "400", line_height: "24px", count: 8 }],
+        spacing: [DesignSpacing { kind: "gap", value: "16px", count: 3 }],
+        flex_count: 2,
+        grid_count: 1,
+        max_container_width: 1200,
+    }
+    let report = DesignReport {
+        start_url: "https://example.com/",
+        origin: "https://example.com",
+        max_pages: 20,
+        pages_scanned: 1,
+        skipped_by_robots: 2,
+        crawl_delay_ms: 500,
+        pages: [page],
+    }
+    let md = render_design_md(report)
+    assert md.contains("# Design Reference: https://example.com")
+    assert md.contains("Skipped by robots.txt: 2")
+    assert md.contains("`#101820`")
+    assert md.contains("`Inter`")
+    assert md.contains("`<header>`")
+}
+
+test "canonicalize_url deduplicates trailing slashes and default ports" {
+    assert canonicalize_url("https://devvhubb.vercel.app") == "https://devvhubb.vercel.app/"
+    assert canonicalize_url("https://DEVVHUBB.vercel.app:443/#top") == "https://devvhubb.vercel.app/"
+    assert canonicalize_url("http://example.com:80") == "http://example.com/"
+    assert normalize_same_origin_url("https://example.com", "/") == .Some("https://example.com/")
+}

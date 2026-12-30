@@ -1,0 +1,233 @@
+/// Step 5: stdio MCP server exposing all nazar tools (including inline images & visual diff) to `agy`.
+namespace nazar
+
+/// Builds a validated `mcp.Tool` from name, description, and raw JSON Schema object string.
+priv fn make_tool(name: str, description: str, schema_json: str) -> mcp.Tool fails { mcp.Error } {
+    let schema = mcp.Schema.parse(schema_json)?
+    mcp.Tool.new(name.clone(), description.clone(), move schema)
+}
+
+/// Builds the full nazar MCP tool catalog (8 tools).
+pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let tools: Vec<mcp.Tool> = [
+        make_tool(
+            "nazar_capture",
+            "Open a URL in Chrome, save desktop/mobile PNG screenshots (plus annotated mobile PNG if off-screen issues exist), run console/network/iframe/overflow/a11y/contrast/font/fold/WebGL checks, and optionally return inline PNG images.",
+            r#"{"type":"object","properties":{"url":{"type":"string","description":"URL to capture"},"out_dir":{"type":"string","description":"Directory to save screenshots (default .nazar/capture)"},"wait_ms":{"type":"integer","description":"Extra settle delay in ms (default 500, max 30000)"},"wait_idle":{"type":"boolean","description":"Wait until network requests go idle"},"wait_for":{"type":"string","description":"CSS selector to wait for before capture"},"wait_text_gone":{"type":"string","description":"Loading text to wait to disappear"},"actions_json":{"type":"string","description":"JSON array of actions: [{kind:click|type|scroll|hover|wait,selector,text,x,y,ms}]"},"viewports":{"type":"string","description":"Comma-separated extra widths e.g. 390,768,1280,1440"},"enable_webgl":{"type":"boolean","description":"Enable software WebGL (SwiftShader)"},"ignore_401":{"type":"boolean","description":"Ignore HTTP 401 failed requests"},"include_images":{"type":"boolean","description":"Return desktop and mobile PNGs inline as MCP image blocks"},"full_page":{"type":"boolean","description":"Capture beyond viewport height"},"visible":{"type":"boolean","description":"Show visible Chrome window"}},"required":["url"]}"#,
+        )?,
+        make_tool(
+            "nazar_check",
+            "Run console error, uncaught exception, failed request (with iframe attribution), overflow, multi-viewport, a11y, contrast, font, tap-target, fold, and WebGL checks on a URL.",
+            r#"{"type":"object","properties":{"url":{"type":"string","description":"URL to inspect"},"wait_ms":{"type":"integer","description":"Extra settle delay in ms (default 500, max 30000)"},"wait_idle":{"type":"boolean","description":"Wait until network requests go idle"},"wait_for":{"type":"string","description":"CSS selector to wait for"},"wait_text_gone":{"type":"string","description":"Loading text to wait to disappear"},"actions_json":{"type":"string","description":"JSON array of interactive steps before checking"},"viewports":{"type":"string","description":"Comma-separated extra widths e.g. 390,768,1280,1440"},"enable_webgl":{"type":"boolean","description":"Enable software WebGL (SwiftShader)"},"ignore_401":{"type":"boolean","description":"Ignore HTTP 401 failed requests"},"visible":{"type":"boolean","description":"Show visible Chrome window"}},"required":["url"]}"#,
+        )?,
+        make_tool(
+            "nazar_scan",
+            "Politely scan same-domain pages (normalized URLs, respects robots.txt and rate limits, never logs in or submits forms), saving screenshots, design.json, and design.md with normalized #hex/rgba colors and full error/request lists.",
+            r#"{"type":"object","properties":{"url":{"type":"string","description":"Starting http:// or https:// URL"},"max_pages":{"type":"integer","description":"Maximum pages to scan (default 20, max 200)"},"delay_ms":{"type":"integer","description":"Minimum delay between page loads in ms (default 500)"},"wait_ms":{"type":"integer","description":"Extra settle delay in ms after load (default 500, max 30000)"},"wait_idle":{"type":"boolean","description":"Wait until network goes idle on each page"},"enable_webgl":{"type":"boolean","description":"Enable software WebGL (SwiftShader)"},"ignore_401":{"type":"boolean","description":"Ignore HTTP 401 failed requests"},"out_dir":{"type":"string","description":"Output directory (default .nazar/scan)"},"full_page":{"type":"boolean","description":"Capture full-page screenshots"}},"required":["url"]}"#,
+        )?,
+        make_tool(
+            "nazar_diff",
+            "Compare two PNG screenshots pixel by pixel using Blood's image.diff, write a highlighted diff PNG, and return changed_percent, mismatched_pixels, and dirty bounding box.",
+            r#"{"type":"object","properties":{"before_path":{"type":"string","description":"Path to before PNG"},"after_path":{"type":"string","description":"Path to after PNG"},"diff_path":{"type":"string","description":"Path to write highlighted diff PNG (optional)"},"tolerance":{"type":"integer","description":"Per-channel tolerance 0-255 (default 2)"}},"required":["before_path","after_path"]}"#,
+        )?,
+        make_tool(
+            "nazar_live_status",
+            "Inspect a live feedback directory (counts of pending, ready_for_review, approved, rejected, reload flag, split dashboard path).",
+            r#"{"type":"object","properties":{"out_dir":{"type":"string","description":"Live feedback directory (default .nazar/live)"}}}"#,
+        )?,
+        make_tool(
+            "nazar_live_feedback",
+            "Read saved click-to-comment feedback items (selector, size, viewport, before/after/crop/diff screenshot paths, diff_percent, comment, status) from a nazar live directory.",
+            r#"{"type":"object","properties":{"out_dir":{"type":"string","description":"Live feedback directory (default .nazar/live)"}}}"#,
+        )?,
+        make_tool(
+            "nazar_live_reload",
+            "Reload localhost URLs for pending feedback items and capture fresh after-screenshots, visual diff PNGs, and updated error/overflow issue counts.",
+            r#"{"type":"object","properties":{"out_dir":{"type":"string","description":"Live feedback directory (default .nazar/live)"}}}"#,
+        )?,
+        make_tool(
+            "nazar_live_decide",
+            "Approve or reject a live-mode feedback item by id and persist the decision in feedback.json.",
+            r#"{"type":"object","properties":{"id":{"type":"string","description":"Feedback item id (e.g. fb-1)"},"status":{"type":"string","enum":["approved","rejected"],"description":"Decision status"},"note":{"type":"string","description":"Optional decision note"},"out_dir":{"type":"string","description":"Live feedback directory (default .nazar/live)"}},"required":["id","status"]}"#,
+        )?,
+    ]
+    mcp.Catalog.new(mcp.Catalog.Spec { tools })?
+}
+
+/// Builds an `mcp.Session` configured for nazar with clear agent instructions.
+pub fn new_mcp_session() -> mcp.Session fails { mcp.Error } {
+    let config = mcp.Session.Config.new("nazar", "0.2.0")
+    config.instructions = .Some(
+        "Use nazar tools to visually inspect websites: nazar_capture (supports wait_idle, actions_json, viewports, enable_webgl, include_images), nazar_check (full console/network/iframe/overflow/a11y/contrast/font/fold/WebGL audit), nazar_scan (polite robots.txt scan with #hex colors and full errors), nazar_diff (pixel diff PNGs), and nazar_live_* (status, feedback, reload with visual diff, decide).",
+    )
+    let catalog = build_mcp_catalog()?
+    mcp.Session.new(move config, move catalog)?
+}
+
+/// Encodes a PNG file on disk into an `mcp.Content.Image` block (returns `.None` on read error).
+priv fn read_png_mcp_image(path: str) -> Option<mcp.Content> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let b64 = std.enc.base64_str(bytes, .Standard)
+    .Some(mcp.Content.Image { data_base64: b64, mime_type: "image/png" })
+}
+
+/// Parses shared `CheckOptions` fields from an MCP tool arguments cursor.
+priv fn parse_mcp_check_opts(cur: std.json.Cursor, visible: bool, enable_webgl: bool) -> CheckOptions
+    needs { std.sys.Fs }
+    fails { NazarError } {
+    let wait_ms = try { cur.u64_or("wait_ms", DEFAULT_WAIT_MS)? } catch { std.json.Bad { .. } => DEFAULT_WAIT_MS }
+    let wait_idle = try { cur.bool_or("wait_idle", false)? } catch { std.json.Bad { .. } => false }
+    let wait_for = try { cur.str_or("wait_for", "")? } catch { std.json.Bad { .. } => "" }
+    let wait_text_gone = try { cur.str_or("wait_text_gone", "")? } catch { std.json.Bad { .. } => "" }
+    let actions_raw = try { cur.str_or("actions_json", "")? } catch { std.json.Bad { .. } => "" }
+    let actions = parse_actions_json(actions_raw)?
+    let vp_raw = try { cur.str_or("viewports", "")? } catch { std.json.Bad { .. } => "" }
+    let viewports = parse_viewports_spec(vp_raw)?
+    let ignore_401 = try { cur.bool_or("ignore_401", false)? } catch { std.json.Bad { .. } => false }
+    let ignore = merge_ignore(load_ignore_file("."), IgnoreConfig { ignore_401, ignore_domains: [] })
+    CheckOptions {
+        wait_ms,
+        wait_idle,
+        wait_for,
+        wait_text_gone,
+        actions,
+        viewports,
+        ignore,
+        chrome: ChromeOptions { visible, enable_webgl },
+    }
+}
+
+/// Dispatches a single MCP `tools/call` and returns an `mcp.Tool.Result` (never panics on user errors).
+pub fn handle_mcp_tool_call(name: str, arguments_raw: str) -> mcp.Tool.Result
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let raw = std.bytes.of_str(arguments_raw)
+    let cur = std.json.Cursor.new(raw)
+
+    let include_images = try { cur.bool_or("include_images", false)? } catch { std.json.Bad { .. } => false }
+    let img_paths: Vec<str> = []
+
+    let res: Result<str, NazarError> = try {
+        let out_json = if name == "nazar_capture" {
+            let url = try { cur.str_or("url", "")? } catch { std.json.Bad { .. } => "" }
+            let out_dir = try { cur.str_or("out_dir", ".nazar/capture")? } catch { std.json.Bad { .. } => ".nazar/capture" }
+            let full_page = try { cur.bool_or("full_page", false)? } catch { std.json.Bad { .. } => false }
+            let visible = try { cur.bool_or("visible", false)? } catch { std.json.Bad { .. } => false }
+            let enable_webgl = try { cur.bool_or("enable_webgl", false)? } catch { std.json.Bad { .. } => false }
+            let opts = parse_mcp_check_opts(cur, visible, enable_webgl)?
+            let report = capture_and_check_full(url, out_dir, full_page, opts)?
+            if include_images {
+                img_paths.push(report.desktop_path.clone())
+                img_paths.push(report.mobile_path.clone())
+                if report.annotated_mobile_path.len() > 0 {
+                    img_paths.push(report.annotated_mobile_path.clone())
+                }
+            }
+            std.json.encode(report)
+        } else if name == "nazar_check" {
+            let url = try { cur.str_or("url", "")? } catch { std.json.Bad { .. } => "" }
+            let visible = try { cur.bool_or("visible", false)? } catch { std.json.Bad { .. } => false }
+            let enable_webgl = try { cur.bool_or("enable_webgl", false)? } catch { std.json.Bad { .. } => false }
+            let opts = parse_mcp_check_opts(cur, visible, enable_webgl)?
+            let checks = check_url_full(url, opts)?
+            std.json.encode(checks)
+        } else if name == "nazar_scan" {
+            let url = try { cur.str_or("url", "")? } catch { std.json.Bad { .. } => "" }
+            let max_pages = try { cur.u64_or("max_pages", 20)? } catch { std.json.Bad { .. } => 20 }
+            let delay_ms = try { cur.u64_or("delay_ms", 500)? } catch { std.json.Bad { .. } => 500 }
+            let wait_ms = try { cur.u64_or("wait_ms", DEFAULT_WAIT_MS)? } catch { std.json.Bad { .. } => DEFAULT_WAIT_MS }
+            let wait_idle = try { cur.bool_or("wait_idle", false)? } catch { std.json.Bad { .. } => false }
+            let enable_webgl = try { cur.bool_or("enable_webgl", false)? } catch { std.json.Bad { .. } => false }
+            let ignore_401 = try { cur.bool_or("ignore_401", false)? } catch { std.json.Bad { .. } => false }
+            let out_dir = try { cur.str_or("out_dir", ".nazar/scan")? } catch { std.json.Bad { .. } => ".nazar/scan" }
+            let full_page = try { cur.bool_or("full_page", false)? } catch { std.json.Bad { .. } => false }
+            let ignore = merge_ignore(load_ignore_file("."), IgnoreConfig { ignore_401, ignore_domains: [] })
+            let report = scan_site(
+                url,
+                ScanOptions {
+                    max_pages,
+                    delay_ms,
+                    wait_ms,
+                    wait_idle,
+                    out_dir,
+                    full_page,
+                    ignore,
+                    chrome: ChromeOptions { enable_webgl },
+                },
+            )?
+            std.json.encode(report)
+        } else if name == "nazar_diff" {
+            let before_path = try { cur.str_or("before_path", "")? } catch { std.json.Bad { .. } => "" }
+            let after_path = try { cur.str_or("after_path", "")? } catch { std.json.Bad { .. } => "" }
+            let diff_path = try { cur.str_or("diff_path", "")? } catch { std.json.Bad { .. } => "" }
+            let tol_u64 = try { cur.u64_or("tolerance", 2)? } catch { std.json.Bad { .. } => 2 }
+            let tol: u8 = if tol_u64 > 255 { 255 } else { tol_u64.to_u8() }
+            let diff_report = diff_png_files(before_path, after_path, diff_path, tol)?
+            std.json.encode(diff_report)
+        } else if name == "nazar_live_status" {
+            let out_dir = try { cur.str_or("out_dir", ".nazar/live")? } catch { std.json.Bad { .. } => ".nazar/live" }
+            std.json.encode(live_status(out_dir)?)
+        } else if name == "nazar_live_feedback" {
+            let out_dir = try { cur.str_or("out_dir", ".nazar/live")? } catch { std.json.Bad { .. } => ".nazar/live" }
+            std.json.encode(load_feedback(out_dir)?)
+        } else if name == "nazar_live_reload" {
+            let out_dir = try { cur.str_or("out_dir", ".nazar/live")? } catch { std.json.Bad { .. } => ".nazar/live" }
+            std.json.encode(capture_after_screenshots(out_dir, ChromeOptions {})?)
+        } else if name == "nazar_live_decide" {
+            let out_dir = try { cur.str_or("out_dir", ".nazar/live")? } catch { std.json.Bad { .. } => ".nazar/live" }
+            let id = try { cur.str_or("id", "")? } catch { std.json.Bad { .. } => "" }
+            let status = try { cur.str_or("status", "")? } catch { std.json.Bad { .. } => "" }
+            let note = try { cur.str_or("note", "")? } catch { std.json.Bad { .. } => "" }
+            std.json.encode(decide_feedback(out_dir, id, status, note)?)
+        } else {
+            fail NazarError.Json { message: "unknown tool: $name" }
+        }
+        Result<str, NazarError>.Ok(out_json)
+    } catch {
+        err => Result<str, NazarError>.Err(err),
+    }
+
+    match move res {
+        .Ok(json_text) => {
+            if include_images && img_paths.len() > 0 {
+                let blocks: Vec<mcp.Content> = [mcp.Content.Text { text: move json_text }]
+                for p in img_paths {
+                    if read_png_mcp_image(p) is .Some(img_block) {
+                        blocks.push(move img_block)
+                    }
+                }
+                mcp.Tool.Result { content: blocks }
+            } else {
+                mcp.Tool.Result.text(move json_text)
+            }
+        },
+        .Err(err) => mcp.Tool.Result.error(describe_error(err)),
+    }
+}
+
+/// Runs the nazar MCP server over stdio until EOF or broken pipe.
+pub fn run_mcp_server()
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, tls.Tls }
+    fails { NazarError } {
+    let session = try { new_mcp_session()? } catch {
+        err => fail NazarError.Json { message: "mcp init failed: ${err.message}" },
+    }
+    let runner = mcp.stdio.Runner.new()
+    loop {
+        let ev_opt = try { runner.next(mut session)? } catch {
+            err => fail NazarError.Io { message: "mcp stdio error: ${err.message}" },
+        }
+        let .Some(ev) = ev_opt else { break }
+        match move ev {
+            .CallTool { call } => {
+                let result = handle_mcp_tool_call(call.name, call.arguments_raw)
+                let _ = session.reply_tool(call.id, move result)
+            },
+            _ => continue,
+        }
+        let _ = try { runner.flush(mut session)? } catch {
+            err => fail NazarError.Io { message: "mcp flush error: ${err.message}" },
+        }
+    }
+}

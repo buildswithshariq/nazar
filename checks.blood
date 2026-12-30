@@ -1,0 +1,857 @@
+/// Step 2 + Audit: console/network/iframe checks, overflow/off-screen, a11y, contrast, fold, fonts, WebGL, and multi-viewport checks.
+namespace nazar
+
+/// One JavaScript console error or uncaught page exception, with source frame attribution.
+@derive(std.Json, std.Show, std.Eq)
+pub struct ConsoleIssue {
+    pub level: str,
+    pub text: str,
+    pub url: str,
+    pub line: u64,
+    pub source_frame: str = "",
+}
+
+/// One failed network request (transport failure or HTTP status >= 400), with source frame attribution.
+@derive(std.Json, std.Show, std.Eq)
+pub struct NetworkIssue {
+    pub url: str,
+    pub status: u64,
+    pub reason: str,
+    pub resource_type: str,
+    pub source_frame: str = "",
+}
+
+/// One visible element extending past the left or right edge of the viewport.
+@derive(std.Json, std.Show, std.Eq)
+pub struct OffscreenElement {
+    pub selector: str,
+    pub tag: str,
+    pub left: i64,
+    pub right: i64,
+    pub top: i64,
+    pub height: i64,
+    pub width: i64,
+    pub overflow_left: i64,
+    pub overflow_right: i64,
+}
+
+/// Overflow and off-screen report for a single viewport (`desktop`, `mobile`, or `768px` etc.).
+@derive(std.Json, std.Show, std.Eq)
+pub struct ViewportCheck {
+    pub viewport: str,
+    pub inner_width: u64,
+    pub scroll_width: u64,
+    pub has_horizontal_overflow: bool,
+    pub overflow_px: i64,
+    pub offscreen: Vec<OffscreenElement>,
+}
+
+/// Accessibility, contrast, font-load, tap-target, above-the-fold, and WebGL audit metrics.
+@derive(std.Json, std.Show, std.Eq)
+pub struct QualityAudit {
+    pub has_viewport_meta: bool,
+    pub webgl_available: bool,
+    pub missing_alt_images: u64,
+    pub unlabeled_inputs: u64,
+    pub empty_buttons_links: u64,
+    pub heading_skips: u64,
+    pub low_contrast_count: u64,
+    pub small_tap_targets: u64,
+    pub unloaded_fonts: Vec<str>,
+    pub below_fold_ctas: Vec<str>,
+}
+
+/// Ignore rules loaded from flags or `.nazarignore` to keep checks signal-only.
+@derive(std.Json, std.Show, std.Eq)
+pub struct IgnoreConfig {
+    pub ignore_401: bool = false,
+    pub ignore_domains: Vec<str> = [],
+}
+
+/// Full options for running `check` or `capture`.
+pub struct CheckOptions {
+    pub wait_ms: u64 = DEFAULT_WAIT_MS,
+    pub wait_idle: bool = false,
+    pub wait_for: str = "",
+    pub wait_text_gone: str = "",
+    pub actions: Vec<UiAction> = [],
+    pub viewports: Vec<u64> = [],
+    pub ignore: IgnoreConfig = IgnoreConfig {},
+    pub chrome: ChromeOptions = ChromeOptions {},
+}
+
+/// Full diagnostic check report across console, network, desktop, mobile, extra viewports, and audit.
+@derive(std.Json, std.Show)
+pub struct PageChecks {
+    pub url: str,
+    pub console_errors: Vec<ConsoleIssue>,
+    pub failed_requests: Vec<NetworkIssue>,
+    pub desktop: ViewportCheck,
+    pub mobile: ViewportCheck,
+    pub extra_viewports: Vec<ViewportCheck> = [],
+    pub audit: Option<QualityAudit> = .None,
+}
+
+/// Parses a comma-separated viewport width list like `"390,768,1280,1440"`.
+pub fn parse_viewports_spec(spec: str) -> Vec<u64> fails { NazarError } {
+    let trimmed = spec.trim()
+    if trimmed.len() == 0 {
+        return []
+    }
+    let out: Vec<u64> = []
+    for part in trimmed.split(",") {
+        let p = part.trim()
+        if p.len() == 0 {
+            continue
+        }
+        let w = try { std.num.parse_u64(p)? } catch {
+            std.Malformed { .. } => fail NazarError.Json { message: "invalid viewport width: $p" },
+            std.Overflow { .. } => fail NazarError.Json { message: "viewport width out of range: $p" },
+        }
+        if w < 200 || w > 4096 {
+            fail NazarError.Json { message: "viewport width must be between 200 and 4096: $w" }
+        }
+        out.push(w)
+    }
+    out
+}
+
+/// Loads `.nazarignore` if present (`ignore-401`, `domain:example.com`, or bare domain lines).
+pub fn load_ignore_file(dir: str) -> IgnoreConfig needs { std.sys.Fs } {
+    let path = std.path.join(dir, ".nazarignore")
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return IgnoreConfig {}
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return IgnoreConfig {},
+        std.Malformed { .. } => return IgnoreConfig {},
+    }
+    let ignore_401 = false
+    let ignore_domains: Vec<str> = []
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.len() == 0 || line.starts_with("#") {
+            continue
+        }
+        let low = std.text.ascii_lower_str(line)
+        if low == "ignore-401" || low == "status:401" {
+            ignore_401 = true
+        } else if low.starts_with("domain:") {
+            let d = low[7..low.len()].trim()
+            if d.len() > 0 {
+                ignore_domains.push(d)
+            }
+        } else {
+            ignore_domains.push(low)
+        }
+    }
+    IgnoreConfig { ignore_401, ignore_domains }
+}
+
+/// Merges CLI/MCP ignore options with `.nazarignore` rules.
+pub fn merge_ignore(a: IgnoreConfig, b: IgnoreConfig) -> IgnoreConfig {
+    let domains: Vec<str> = []
+    for d in a.ignore_domains {
+        domains.push(std.text.ascii_lower_str(d.trim()))
+    }
+    for d in b.ignore_domains {
+        let low = std.text.ascii_lower_str(d.trim())
+        if low.len() > 0 && !domains.contains(low) {
+            domains.push(low)
+        }
+    }
+    IgnoreConfig {
+        ignore_401: a.ignore_401 || b.ignore_401,
+        ignore_domains: domains,
+    }
+}
+
+/// Checks if a network issue should be suppressed by `IgnoreConfig`.
+priv fn should_ignore_network(issue: NetworkIssue, cfg: IgnoreConfig) -> bool {
+    if cfg.ignore_401 && issue.status == 401 {
+        return true
+    }
+    let low_url = std.text.ascii_lower_str(issue.url)
+    for d in cfg.ignore_domains {
+        if d.len() > 0 && low_url.contains(d) {
+            return true
+        }
+    }
+    false
+}
+
+/// Filters `NetworkIssue` entries according to `IgnoreConfig`.
+pub fn filter_network_issues(issues: [NetworkIssue], cfg: IgnoreConfig) -> Vec<NetworkIssue> {
+    let kept: Vec<NetworkIssue> = []
+    for issue in issues {
+        if !should_ignore_network(issue, cfg) {
+            kept.push(issue.clone())
+        }
+    }
+    kept
+}
+
+/// Builds the JavaScript snippet that measures horizontal overflow and off-screen elements
+/// against the intended `target_width` (so mobile zoom-out cannot hide overflow!).
+pub fn layout_check_js(target_width: u64) -> str {
+    let body = r#"JSON.stringify(((targetWidth) => {
+  const vw = targetWidth > 0 ? targetWidth : (document.documentElement.clientWidth || window.innerWidth);
+  const sw = Math.max(
+    document.documentElement.scrollWidth,
+    document.body ? document.body.scrollWidth : 0,
+    window.innerWidth || 0
+  );
+  const overflowPx = sw - vw;
+  function selectorFor(el) {
+    if (el.id) return '#' + CSS.escape(el.id);
+    const parts = [];
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 4) {
+      let part = cur.tagName.toLowerCase();
+      if (typeof cur.className === 'string' && cur.className.trim()) {
+        const cls = cur.className.trim().split(/\s+/).slice(0, 2).map(c => '.' + CSS.escape(c)).join('');
+        part += cls;
+      }
+      const parent = cur.parentElement;
+      if (parent && parent.children.length > 1) {
+        let idx = 1;
+        for (const sib of parent.children) {
+          if (sib === cur) break;
+          if (sib.tagName === cur.tagName) idx++;
+        }
+        part += ':nth-of-type(' + idx + ')';
+      }
+      parts.unshift(part);
+      cur = parent;
+      depth++;
+    }
+    return parts.join(' > ');
+  }
+  function isClipped(el) {
+    let p = el.parentElement;
+    while (p && p !== document.body && p !== document.documentElement) {
+      const cs = getComputedStyle(p);
+      if (cs.overflowX === 'hidden' || cs.overflowX === 'clip' || cs.overflowX === 'auto' || cs.overflowX === 'scroll') {
+        const pr = p.getBoundingClientRect();
+        const er = el.getBoundingClientRect();
+        if (pr.right <= vw + 1 && pr.left >= -1) return true;
+        if (er.left >= pr.left && er.right <= pr.right) return true;
+      }
+      p = p.parentElement;
+    }
+    return false;
+  }
+  const offscreen = [];
+  const all = document.querySelectorAll('body *');
+  for (const el of all) {
+    if (offscreen.length >= 25) break;
+    const tag = el.tagName.toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'meta' || tag === 'link' || tag === 'template') continue;
+    if (el.id && el.id.startsWith('__nazar')) continue;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) continue;
+    const ovL = Math.round(Math.max(0, -r.left));
+    const ovR = Math.round(Math.max(0, r.right - vw));
+    if (ovL > 1 || ovR > 1) {
+      if (isClipped(el)) continue;
+      offscreen.push({
+        selector: selectorFor(el),
+        tag: tag,
+        left: Math.round(r.left),
+        right: Math.round(r.right),
+        top: Math.round(r.top),
+        height: Math.round(r.height),
+        width: Math.round(r.width),
+        overflow_left: ovL,
+        overflow_right: ovR,
+      });
+    }
+  }
+  return {
+    inner_width: vw,
+    scroll_width: sw,
+    has_horizontal_overflow: overflowPx > 1,
+    overflow_px: overflowPx,
+    offscreen: offscreen,
+  };
+})("#
+    "$body$target_width))"
+}
+
+/// JavaScript audit for a11y basics, WCAG AA contrast, tap targets, fonts, fold CTAs, and WebGL.
+pub const QUALITY_AUDIT_JS: str = r#"JSON.stringify((() => {
+  const hasViewportMeta = Boolean(document.querySelector('meta[name="viewport"]'));
+  let webglAvailable = false;
+  try {
+    const cv = document.createElement('canvas');
+    webglAvailable = Boolean(cv.getContext('webgl2') || cv.getContext('webgl'));
+  } catch (_) {}
+
+  let missingAlt = 0;
+  for (const img of document.querySelectorAll('img')) {
+    if (!img.hasAttribute('alt')) missingAlt++;
+  }
+
+  let unlabeledInputs = 0;
+  for (const inp of document.querySelectorAll('input, textarea, select')) {
+    const type = (inp.getAttribute('type') || '').toLowerCase();
+    if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset') continue;
+    const aria = inp.getAttribute('aria-label') || inp.getAttribute('aria-labelledby');
+    const id = inp.id;
+    const hasFor = id ? Boolean(document.querySelector('label[for="' + CSS.escape(id) + '"]')) : false;
+    const wrapped = Boolean(inp.closest('label'));
+    const placeholder = inp.getAttribute('placeholder') || '';
+    if (!aria && !hasFor && !wrapped && !placeholder) unlabeledInputs++;
+  }
+
+  let emptyControls = 0;
+  for (const el of document.querySelectorAll('a, button')) {
+    if (el.id && el.id.startsWith('__nazar')) continue;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    const txt = (el.innerText || el.textContent || '').trim();
+    const aria = (el.getAttribute('aria-label') || el.getAttribute('title') || '').trim();
+    const hasImgAlt = Boolean(el.querySelector('img[alt]:not([alt=""])'));
+    if (!txt && !aria && !hasImgAlt) emptyControls++;
+  }
+
+  let headingSkips = 0;
+  let lastLevel = 0;
+  for (const h of document.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
+    const lvl = parseInt(h.tagName.slice(1), 10);
+    if (lastLevel > 0 && lvl > lastLevel + 1) headingSkips++;
+    lastLevel = lvl;
+  }
+
+  // Contrast helper using 1x1 canvas so modern CSS Color 4 formats work.
+  const c = document.createElement('canvas');
+  c.width = 1; c.height = 1;
+  const ctx = c.getContext('2d');
+  function parseRgba(col) {
+    if (!ctx || !col || col === 'transparent') return [0, 0, 0, 0];
+    try {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = col;
+      ctx.fillRect(0, 0, 1, 1);
+      const d = ctx.getImageData(0, 0, 1, 1).data;
+      return [d[0], d[1], d[2], d[3] / 255];
+    } catch (_) {
+      return [0, 0, 0, 0];
+    }
+  }
+  function lum(rgb) {
+    const ch = rgb.slice(0, 3).map(v => {
+      const s = v / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  }
+  function effectiveBg(el) {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const bg = parseRgba(getComputedStyle(cur).backgroundColor);
+      if (bg[3] >= 0.75) return bg;
+      cur = cur.parentElement;
+    }
+    return [255, 255, 255, 1];
+  }
+
+  let lowContrast = 0;
+  let checkedText = 0;
+  for (const el of document.querySelectorAll('p, a, button, label, h1, h2, h3, span, li')) {
+    if (checkedText >= 150) break;
+    if (el.id && el.id.startsWith('__nazar')) continue;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.2) continue;
+    const ownText = Array.from(el.childNodes).filter(n => n.nodeType === 3 && n.textContent.trim().length > 0).length > 0;
+    if (!ownText) continue;
+    checkedText++;
+    const fg = parseRgba(cs.color);
+    const bg = effectiveBg(el);
+    const l1 = Math.max(lum(fg), lum(bg));
+    const l2 = Math.min(lum(fg), lum(bg));
+    const ratio = (l1 + 0.05) / (l2 + 0.05);
+    const fontSize = parseFloat(cs.fontSize) || 16;
+    const threshold = fontSize >= 24 ? 3.0 : 4.5;
+    if (ratio < threshold) lowContrast++;
+  }
+
+  const unloadedFonts = [];
+  if (document.fonts) {
+    for (const f of document.fonts) {
+      if (f.status === 'error' || f.status === 'unloaded') {
+        const label = f.family.replace(/['"]/g, '');
+        if (label && !unloadedFonts.includes(label) && unloadedFonts.length < 10) {
+          unloadedFonts.push(label);
+        }
+      }
+    }
+  }
+
+  let smallTapTargets = 0;
+  const belowFoldCtas = [];
+  const foldH = 844;
+  for (const el of document.querySelectorAll('a, button, input[type="submit"], input[type="button"]')) {
+    if (el.id && el.id.startsWith('__nazar')) continue;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+    const r = el.getBoundingClientRect();
+    if (r.width === 0 || r.height === 0) continue;
+    if (window.innerWidth <= 500 && (r.width < 44 || r.height < 44)) {
+      smallTapTargets++;
+    }
+    const label = (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 48);
+    if (window.innerWidth <= 500 && label && r.top >= foldH && belowFoldCtas.length < 8) {
+      belowFoldCtas.push(label);
+    }
+  }
+
+  return {
+    has_viewport_meta: hasViewportMeta,
+    webgl_available: webglAvailable,
+    missing_alt_images: missingAlt,
+    unlabeled_inputs: unlabeledInputs,
+    empty_buttons_links: emptyControls,
+    heading_skips: headingSkips,
+    low_contrast_count: lowContrast,
+    small_tap_targets: smallTapTargets,
+    unloaded_fonts: unloadedFonts,
+    below_fold_ctas: belowFoldCtas,
+  };
+})())"#
+
+/// Helper that extracts string representation from a CDP `RemoteObject` JSON cursor.
+priv fn remote_obj_text(obj: std.json.Cursor) -> str {
+    let val_opt = try { obj.opt_field("value")? } catch { std.json.Bad { .. } => .None }
+    if val_opt is .Some(v) {
+        let s = try { v.as_str()? } catch {
+            std.json.Bad { .. } => {
+                let raw = try { v.raw()? } catch { std.json.Bad { .. } => return "" }
+                std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => "" }
+            },
+        }
+        if s.len() > 0 {
+            return s
+        }
+    }
+    try { obj.str_or("description", "")? } catch { std.json.Bad { .. } => "" }
+}
+
+/// Parses buffered CDP events into console errors and failed network requests with iframe attribution.
+pub fn parse_console_and_network_events(events: [str]) -> (Vec<ConsoleIssue>, Vec<NetworkIssue>) {
+    let console_errors: Vec<ConsoleIssue> = []
+    let failed_requests: Vec<NetworkIssue> = []
+    let req_urls: Map<str, str> = Map.new()
+    let req_docs: Map<str, str> = Map.new()
+
+    for ev in events {
+        let raw = std.bytes.of_str(ev)
+        let cur = std.json.Cursor.new(raw)
+        let method_opt = try { cur.opt_str("method")? } catch { std.json.Bad { .. } => .None }
+        let .Some(method) = method_opt else { continue }
+        let params_opt = try { cur.opt_field("params")? } catch { std.json.Bad { .. } => .None }
+        let .Some(params) = params_opt else { continue }
+
+        if method == "Runtime.consoleAPICalled" {
+            let kind = try { params.str_or("type", "")? } catch { std.json.Bad { .. } => "" }
+            if kind == "error" || kind == "assert" {
+                let parts: Vec<str> = []
+                let args_opt = try { params.opt_field("args")? } catch { std.json.Bad { .. } => .None }
+                if args_opt is .Some(args_cur) {
+                    let ac = args_cur
+                    loop {
+                        let next = try { ac.next_elem()? } catch { std.json.Bad { .. } => .None }
+                        let .Some(elem) = next else { break }
+                        let t = remote_obj_text(elem)
+                        if t.len() > 0 {
+                            parts.push(t)
+                        }
+                    }
+                }
+                let src_frame = try {
+                    if params.opt_field("stackTrace")? is .Some(st) {
+                        if st.opt_field("callFrames")? is .Some(cfs) {
+                            let cf = cfs
+                            if cf.next_elem()? is .Some(first) {
+                                first.str_or("url", "")?
+                            } else {
+                                ""
+                            }
+                        } else {
+                            ""
+                        }
+                    } else {
+                        ""
+                    }
+                } catch { std.json.Bad { .. } => "" }
+                let text = if parts.len() > 0 { std.text.join(parts, " ") } else { "console.$kind" }
+                console_errors.push(ConsoleIssue {
+                    level: kind,
+                    text,
+                    url: src_frame.clone(),
+                    line: 0,
+                    source_frame: src_frame,
+                })
+            }
+        } else if method == "Runtime.exceptionThrown" {
+            let det_opt = try { params.opt_field("exceptionDetails")? } catch { std.json.Bad { .. } => .None }
+            if det_opt is .Some(det) {
+                let base = try { det.str_or("text", "Uncaught exception")? } catch { std.json.Bad { .. } => "Uncaught exception" }
+                let desc = try {
+                    if det.opt_field("exception")? is .Some(ex) {
+                        ex.str_or("description", "")?
+                    } else {
+                        ""
+                    }
+                } catch { std.json.Bad { .. } => "" }
+                let url = try { det.str_or("url", "")? } catch { std.json.Bad { .. } => "" }
+                let line = try { det.u64_or("lineNumber", 0)? } catch { std.json.Bad { .. } => 0 }
+                let text = if desc.len() > 0 { "$base: $desc" } else { base }
+                console_errors.push(ConsoleIssue {
+                    level: "exception",
+                    text,
+                    url: url.clone(),
+                    line,
+                    source_frame: url,
+                })
+            }
+        } else if method == "Network.requestWillBeSent" {
+            let req_id = try { params.str_or("requestId", "")? } catch { std.json.Bad { .. } => "" }
+            let doc_url = try { params.str_or("documentURL", "")? } catch { std.json.Bad { .. } => "" }
+            let req_url = try {
+                if params.opt_field("request")? is .Some(req) {
+                    req.str_or("url", "")?
+                } else {
+                    ""
+                }
+            } catch { std.json.Bad { .. } => "" }
+            if req_id.len() > 0 && req_url.len() > 0 {
+                req_urls.insert(req_id.clone(), req_url)
+                if doc_url.len() > 0 {
+                    req_docs.insert(req_id, doc_url)
+                }
+            }
+        } else if method == "Network.loadingFailed" {
+            let req_id = try { params.str_or("requestId", "")? } catch { std.json.Bad { .. } => "" }
+            let canceled = try { params.bool_or("canceled", false)? } catch { std.json.Bad { .. } => false }
+            if !canceled {
+                let url = req_urls.lookup(req_id.clone()) ?? ""
+                let source_frame = req_docs.lookup(req_id) ?? ""
+                let reason = try { params.str_or("errorText", "loading failed")? } catch { std.json.Bad { .. } => "loading failed" }
+                let rtype = try { params.str_or("type", "")? } catch { std.json.Bad { .. } => "" }
+                failed_requests.push(NetworkIssue {
+                    url,
+                    status: 0,
+                    reason,
+                    resource_type: rtype,
+                    source_frame,
+                })
+            }
+        } else if method == "Network.responseReceived" {
+            let req_id = try { params.str_or("requestId", "")? } catch { std.json.Bad { .. } => "" }
+            let resp_opt = try { params.opt_field("response")? } catch { std.json.Bad { .. } => .None }
+            if resp_opt is .Some(resp) {
+                let status = try { resp.u64_or("status", 0)? } catch { std.json.Bad { .. } => 0 }
+                if status >= 400 {
+                    let url = try { resp.str_or("url", "")? } catch { std.json.Bad { .. } => "" }
+                    let reason = try { resp.str_or("statusText", "HTTP $status")? } catch { std.json.Bad { .. } => "HTTP $status" }
+                    let rtype = try { params.str_or("type", "")? } catch { std.json.Bad { .. } => "" }
+                    let source_frame = req_docs.lookup(req_id) ?? ""
+                    failed_requests.push(NetworkIssue {
+                        url,
+                        status,
+                        reason,
+                        resource_type: rtype,
+                        source_frame,
+                    })
+                }
+            }
+        }
+    }
+    (console_errors, failed_requests)
+}
+
+/// Parses the JSON string returned by `layout_check_js` into a `ViewportCheck`.
+pub fn parse_viewport_check(viewport: str, json_str: str) -> ViewportCheck fails { NazarError } {
+    let raw = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(raw)
+    let offscreen: Vec<OffscreenElement> = []
+    let inner_width = try { cur.u64_or("inner_width", 0)? } catch {
+        err => fail NazarError.Json { message: "bad viewport inner_width: ${err.format()}" },
+    }
+    let scroll_width = try { cur.u64_or("scroll_width", 0)? } catch {
+        err => fail NazarError.Json { message: "bad viewport scroll_width: ${err.format()}" },
+    }
+    let has_horizontal_overflow = try { cur.bool_or("has_horizontal_overflow", false)? } catch {
+        err => fail NazarError.Json { message: "bad viewport has_horizontal_overflow: ${err.format()}" },
+    }
+    let overflow_px = try { cur.i64_or("overflow_px", 0)? } catch {
+        err => fail NazarError.Json { message: "bad viewport overflow_px: ${err.format()}" },
+    }
+    let list_opt = try { cur.opt_field("offscreen")? } catch { std.json.Bad { .. } => .None }
+    if list_opt is .Some(list_cur) {
+        let lc = list_cur
+        loop {
+            let next = try { lc.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(el) = next else { break }
+            offscreen.push(OffscreenElement {
+                selector: try { el.str_or("selector", "")? } catch { std.json.Bad { .. } => "" },
+                tag: try { el.str_or("tag", "")? } catch { std.json.Bad { .. } => "" },
+                left: try { el.i64_or("left", 0)? } catch { std.json.Bad { .. } => 0 },
+                right: try { el.i64_or("right", 0)? } catch { std.json.Bad { .. } => 0 },
+                top: try { el.i64_or("top", 0)? } catch { std.json.Bad { .. } => 0 },
+                height: try { el.i64_or("height", 0)? } catch { std.json.Bad { .. } => 0 },
+                width: try { el.i64_or("width", 0)? } catch { std.json.Bad { .. } => 0 },
+                overflow_left: try { el.i64_or("overflow_left", 0)? } catch { std.json.Bad { .. } => 0 },
+                overflow_right: try { el.i64_or("overflow_right", 0)? } catch { std.json.Bad { .. } => 0 },
+            })
+        }
+    }
+    ViewportCheck {
+        viewport: viewport.clone(),
+        inner_width,
+        scroll_width,
+        has_horizontal_overflow,
+        overflow_px,
+        offscreen,
+    }
+}
+
+/// Parses the JSON string returned by `QUALITY_AUDIT_JS`.
+pub fn parse_quality_audit(json_str: str) -> QualityAudit fails { NazarError } {
+    let raw = std.bytes.of_str(json_str)
+    let cur = std.json.Cursor.new(raw)
+    let unloaded_fonts: Vec<str> = []
+    let f_opt = try { cur.opt_field("unloaded_fonts")? } catch { std.json.Bad { .. } => .None }
+    if f_opt is .Some(fc) {
+        let f = fc
+        loop {
+            let next = try { f.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(el) = next else { break }
+            let s = try { el.as_str()? } catch { std.json.Bad { .. } => "" }
+            if s.len() > 0 {
+                unloaded_fonts.push(s)
+            }
+        }
+    }
+    let below_fold_ctas: Vec<str> = []
+    let c_opt = try { cur.opt_field("below_fold_ctas")? } catch { std.json.Bad { .. } => .None }
+    if c_opt is .Some(cc) {
+        let c = cc
+        loop {
+            let next = try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(el) = next else { break }
+            let s = try { el.as_str()? } catch { std.json.Bad { .. } => "" }
+            if s.len() > 0 {
+                below_fold_ctas.push(s)
+            }
+        }
+    }
+    QualityAudit {
+        has_viewport_meta: try { cur.bool_or("has_viewport_meta", true)? } catch { std.json.Bad { .. } => true },
+        webgl_available: try { cur.bool_or("webgl_available", false)? } catch { std.json.Bad { .. } => false },
+        missing_alt_images: try { cur.u64_or("missing_alt_images", 0)? } catch { std.json.Bad { .. } => 0 },
+        unlabeled_inputs: try { cur.u64_or("unlabeled_inputs", 0)? } catch { std.json.Bad { .. } => 0 },
+        empty_buttons_links: try { cur.u64_or("empty_buttons_links", 0)? } catch { std.json.Bad { .. } => 0 },
+        heading_skips: try { cur.u64_or("heading_skips", 0)? } catch { std.json.Bad { .. } => 0 },
+        low_contrast_count: try { cur.u64_or("low_contrast_count", 0)? } catch { std.json.Bad { .. } => 0 },
+        small_tap_targets: try { cur.u64_or("small_tap_targets", 0)? } catch { std.json.Bad { .. } => 0 },
+        unloaded_fonts,
+        below_fold_ctas,
+    }
+}
+
+/// Evaluates `layout_check_js(target_width)` in the active tab for `viewport`.
+pub fn check_current_viewport_width(
+    mut cdp: CdpClient,
+    session_id: str,
+    viewport: str,
+    target_w: u64,
+    timeout_ms: u64,
+) -> ViewportCheck
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let raw = cdp.eval_js_str(session_id, layout_check_js(target_w), timeout_ms)?
+    parse_viewport_check(viewport, raw)?
+}
+
+/// Evaluates `layout_check_js` for `"desktop"` (1440) or `"mobile"` (390).
+pub fn check_current_viewport(
+    mut cdp: CdpClient,
+    session_id: str,
+    viewport: str,
+    timeout_ms: u64,
+) -> ViewportCheck
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let target_w = if viewport == "mobile" { MOBILE_WIDTH } else { DESKTOP_WIDTH }
+    check_current_viewport_width(mut cdp, session_id, viewport, target_w, timeout_ms)?
+}
+
+/// Runs `QUALITY_AUDIT_JS` on the current viewport.
+pub fn run_quality_audit(
+    mut cdp: CdpClient,
+    session_id: str,
+    timeout_ms: u64,
+) -> QualityAudit
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let raw = cdp.eval_js_str(session_id, QUALITY_AUDIT_JS, timeout_ms)?
+    parse_quality_audit(raw)?
+}
+
+/// Returns total number of issues (console + network + desktop/mobile/extra overflow + off-screen).
+pub fn count_issues(checks: PageChecks) -> u64 {
+    let ov_d: u64 = if checks.desktop.has_horizontal_overflow { 1 } else { 0 }
+    let ov_m: u64 = if checks.mobile.has_horizontal_overflow { 1 } else { 0 }
+    let extra: u64 = 0
+    for ev in checks.extra_viewports {
+        let ov_e: u64 = if ev.has_horizontal_overflow { 1 } else { 0 }
+        extra += ov_e + ev.offscreen.len()
+    }
+    checks.console_errors.len()
+        + checks.failed_requests.len()
+        + ov_d
+        + ov_m
+        + checks.desktop.offscreen.len()
+        + checks.mobile.offscreen.len()
+        + extra
+}
+
+/// Formats a concise human-readable summary of `PageChecks`.
+pub fn format_checks(checks: PageChecks) -> str {
+    let out = std.bytes.Bytes.new()
+    let total = count_issues(checks)
+    out.push_str("checks for ${checks.url}: $total issue(s)\n")
+    out.push_str("  console errors:  ${checks.console_errors.len()}\n")
+    for err in checks.console_errors {
+        let frame_s = if err.source_frame.len() > 0 { " [frame=${err.source_frame}]" } else { "" }
+        out.push_str("    - [${err.level}] ${err.text}$frame_s\n")
+    }
+    out.push_str("  failed requests: ${checks.failed_requests.len()}\n")
+    for req in checks.failed_requests {
+        let frame_s = if req.source_frame.len() > 0 { " [frame=${req.source_frame}]" } else { "" }
+        out.push_str("    - [${req.status}] ${req.url} (${req.reason})$frame_s\n")
+    }
+    let d_ov = if checks.desktop.has_horizontal_overflow { "OVERFLOW +${checks.desktop.overflow_px}px" } else { "ok" }
+    out.push_str("  desktop (${checks.desktop.inner_width}px): $d_ov (scrollWidth=${checks.desktop.scroll_width}, offscreen=${checks.desktop.offscreen.len()})\n")
+    for el in checks.desktop.offscreen {
+        out.push_str("    - ${el.selector} [left=${el.left}, right=${el.right}, +L=${el.overflow_left}px, +R=${el.overflow_right}px]\n")
+    }
+    let m_ov = if checks.mobile.has_horizontal_overflow { "OVERFLOW +${checks.mobile.overflow_px}px" } else { "ok" }
+    out.push_str("  mobile (${checks.mobile.inner_width}px):  $m_ov (scrollWidth=${checks.mobile.scroll_width}, offscreen=${checks.mobile.offscreen.len()})\n")
+    for el in checks.mobile.offscreen {
+        out.push_str("    - ${el.selector} [left=${el.left}, right=${el.right}, +L=${el.overflow_left}px, +R=${el.overflow_right}px]\n")
+    }
+    for ev in checks.extra_viewports {
+        let e_ov = if ev.has_horizontal_overflow { "OVERFLOW +${ev.overflow_px}px" } else { "ok" }
+        out.push_str("  ${ev.viewport} (${ev.inner_width}px): $e_ov (scrollWidth=${ev.scroll_width}, offscreen=${ev.offscreen.len()})\n")
+    }
+    if checks.audit is .Some(a) {
+        out.push_str("  audit: viewport_meta=${a.has_viewport_meta}, webgl=${a.webgl_available}, alt_missing=${a.missing_alt_images}, unlabeled_inputs=${a.unlabeled_inputs}, empty_controls=${a.empty_buttons_links}, heading_skips=${a.heading_skips}, low_contrast=${a.low_contrast_count}, small_taps=${a.small_tap_targets}\n")
+        if a.below_fold_ctas.len() > 0 {
+            out.push_str("  below-fold CTAs (mobile): ${std.text.join(a.below_fold_ctas, ", ")}\n")
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "checks formatting error\n" }
+}
+
+/// Applies smart settle (`wait_idle`, `wait_for`, `wait_text_gone`, `wait_ms`) and optional `actions`.
+pub fn settle_and_act(
+    mut cdp: CdpClient,
+    session_id: str,
+    opts: CheckOptions,
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    if opts.wait_idle {
+        cdp.wait_for_network_idle(session_id, 500, 10_000)?
+    }
+    if opts.wait_for.len() > 0 {
+        cdp.wait_for_selector(session_id, opts.wait_for, 10_000, timeout_ms)?
+    }
+    if opts.wait_text_gone.len() > 0 {
+        cdp.wait_for_text_gone(session_id, opts.wait_text_gone, 10_000, timeout_ms)?
+    }
+    let settle_ms = clamp_wait_ms(opts.wait_ms)
+    if settle_ms > 0 {
+        std.time.sleep(std.time.millis(settle_ms.to_i64()))
+    }
+    if opts.actions.len() > 0 {
+        cdp.run_actions(session_id, opts.actions, timeout_ms)?
+    }
+}
+
+/// Runs console, network, overflow, and audit checks using full `CheckOptions`.
+pub fn check_url_full(url: str, opts: CheckOptions) -> PageChecks
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { NazarError } {
+    validate_capture_url(url)?
+    let timeout_ms = opts.chrome.timeout_ms
+    let session = launch_chrome(opts.chrome)?
+    defer session.close()
+    let cdp = CdpClient.connect(session.ws_url, timeout_ms)?
+    defer cdp.close()
+    let target_id = cdp.create_target("about:blank", timeout_ms)?
+    let sid = cdp.attach_to_target(target_id, timeout_ms)?
+    cdp.enable_page(sid, timeout_ms)?
+    cdp.enable_runtime(sid, timeout_ms)?
+    cdp.enable_network(sid, timeout_ms)?
+
+    cdp.set_viewport(sid, DESKTOP_WIDTH, DESKTOP_HEIGHT, false, 1, timeout_ms)?
+    cdp.navigate(sid, url, timeout_ms)?
+    cdp.wait_for_load(sid, timeout_ms)?
+    settle_and_act(mut cdp, sid, opts, timeout_ms)?
+    let desktop = check_current_viewport(mut cdp, sid, "desktop", timeout_ms)?
+
+    cdp.set_viewport(sid, MOBILE_WIDTH, MOBILE_HEIGHT, true, 1, timeout_ms)?
+    std.time.sleep(std.time.millis(250))
+    let mobile = check_current_viewport(mut cdp, sid, "mobile", timeout_ms)?
+    let audit = run_quality_audit(mut cdp, sid, timeout_ms)?
+
+    let extra_viewports: Vec<ViewportCheck> = []
+    for w in opts.viewports {
+        if w == DESKTOP_WIDTH || w == MOBILE_WIDTH {
+            continue
+        }
+        let is_mob = w <= 500
+        let h = if is_mob { MOBILE_HEIGHT } else { DESKTOP_HEIGHT }
+        cdp.set_viewport(sid, w, h, is_mob, 1, timeout_ms)?
+        std.time.sleep(std.time.millis(150))
+        extra_viewports.push(check_current_viewport_width(mut cdp, sid, "${w}px", w, timeout_ms)?)
+    }
+
+    let events = cdp.drain_events()
+    let (console_errors, raw_failed) = parse_console_and_network_events(events)
+    let failed_requests = filter_network_issues(raw_failed, opts.ignore)
+    cdp.close_target(target_id, timeout_ms)
+
+    PageChecks {
+        url: url.clone(),
+        console_errors,
+        failed_requests,
+        desktop,
+        mobile,
+        extra_viewports,
+        audit: .Some(audit),
+    }
+}
+
+/// Runs console, network, desktop overflow, and mobile overflow checks on `url` (no screenshots saved).
+pub fn check_url(url: str, opts: ChromeOptions) -> PageChecks
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { NazarError } {
+    check_url_with_wait(url, 250, opts)?
+}
+
+/// Runs console, network, desktop overflow, and mobile overflow checks after settling for `wait_ms`.
+pub fn check_url_with_wait(url: str, wait_ms: u64, opts: ChromeOptions) -> PageChecks
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { NazarError } {
+    check_url_full(url, CheckOptions { wait_ms, chrome: clone_chrome_options(opts) })?
+}

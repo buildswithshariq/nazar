@@ -1,0 +1,272 @@
+/// Self-contained Shadow DOM click-to-comment overlay injected in `nazar live` mode.
+namespace nazar
+
+/// JavaScript injected on every document load during `nazar live`.
+///
+/// Provides a floating toolbar to:
+/// - Toggle click-to-comment inspect mode (hover highlight + selector/size tooltip + comment box)
+/// - Switch between desktop (1440px) and mobile (390px) viewports
+/// - Review saved feedback items and approve/reject each change
+pub const OVERLAY_JS: str = r#"(() => {
+  if (window.__nazarInstalled) return;
+  window.__nazarInstalled = true;
+
+  let inspecting = false;
+  let hovered = null;
+  let pendingItems = [];
+  let currentViewport = window.innerWidth <= 500 ? 'mobile' : 'desktop';
+  let drawerOpen = false;
+  let popover = null;
+
+  function emit(payload) {
+    if (typeof window.__nazarEvent === 'function') {
+      window.__nazarEvent(JSON.stringify(payload));
+    }
+  }
+
+  function selectorFor(el) {
+    if (el.id) return '#' + CSS.escape(el.id);
+    const parts = [];
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 5) {
+      let part = cur.tagName.toLowerCase();
+      if (typeof cur.className === 'string' && cur.className.trim()) {
+        const cls = cur.className.trim().split(/\s+/).slice(0, 2).map(c => '.' + CSS.escape(c)).join('');
+        part += cls;
+      }
+      const parent = cur.parentElement;
+      if (parent && parent.children.length > 1) {
+        let idx = 1;
+        for (const sib of parent.children) {
+          if (sib === cur) break;
+          if (sib.tagName === cur.tagName) idx++;
+        }
+        part += ':nth-of-type(' + idx + ')';
+      }
+      parts.unshift(part);
+      cur = parent;
+      depth++;
+    }
+    return parts.join(' > ');
+  }
+
+  function mount() {
+    if (document.getElementById('__nazar_root')) return;
+    const host = document.createElement('div');
+    host.id = '__nazar_root';
+    host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `
+      <style>
+        .box { position:fixed; border:2px solid #f59e0b; background:rgba(245,158,11,0.12); pointer-events:none; display:none; border-radius:4px; }
+        .tag { position:fixed; background:#111827; color:#fef3c7; font:12px/1.3 ui-monospace,monospace; padding:3px 7px; border-radius:4px; pointer-events:none; display:none; max-width:320px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; box-shadow:0 4px 12px rgba(0,0,0,0.35); }
+        .bar { position:fixed; right:16px; bottom:16px; display:flex; gap:6px; align-items:center; background:#111827; color:#f9fafb; padding:6px 8px; border-radius:999px; pointer-events:auto; font:12px system-ui,sans-serif; box-shadow:0 8px 24px rgba(0,0,0,0.35); border:1px solid #374151; }
+        .bar button { background:#1f2937; color:#f9fafb; border:1px solid #374151; border-radius:999px; padding:5px 10px; cursor:pointer; font:12px system-ui,sans-serif; }
+        .bar button.active { background:#f59e0b; color:#111827; border-color:#f59e0b; font-weight:600; }
+        .pop { position:fixed; background:#111827; color:#f9fafb; border:1px solid #4b5563; border-radius:10px; padding:10px; width:280px; pointer-events:auto; box-shadow:0 12px 32px rgba(0,0,0,0.45); font:12px system-ui,sans-serif; }
+        .pop textarea { width:100%; box-sizing:border-box; min-height:64px; background:#030712; color:#f9fafb; border:1px solid #374151; border-radius:6px; padding:6px; font:12px system-ui,sans-serif; resize:vertical; margin:6px 0; }
+        .pop .row { display:flex; justify-content:flex-end; gap:6px; }
+        .pop .meta { color:#9ca3af; font:11px ui-monospace,monospace; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .pop button { background:#f59e0b; color:#111827; border:0; border-radius:6px; padding:5px 10px; font-weight:600; cursor:pointer; }
+        .pop button.ghost { background:#374151; color:#f9fafb; font-weight:400; }
+        .drawer { position:fixed; right:16px; bottom:62px; width:330px; max-height:60vh; overflow:auto; background:#111827; color:#f9fafb; border:1px solid #374151; border-radius:12px; padding:10px; pointer-events:auto; font:12px system-ui,sans-serif; box-shadow:0 12px 32px rgba(0,0,0,0.45); display:none; }
+        .item { border:1px solid #374151; border-radius:8px; padding:8px; margin-bottom:8px; background:#0b1220; }
+        .item .actions { display:flex; gap:6px; margin-top:6px; }
+        .item button.ok { background:#10b981; color:#052e16; border:0; border-radius:5px; padding:3px 8px; cursor:pointer; font-weight:600; }
+        .item button.no { background:#ef4444; color:#fff; border:0; border-radius:5px; padding:3px 8px; cursor:pointer; font-weight:600; }
+        .muted { color:#9ca3af; font-size:11px; }
+      </style>
+      <div class="box" id="box"></div>
+      <div class="tag" id="tag"></div>
+      <div class="drawer" id="drawer"></div>
+      <div class="bar">
+        <strong style="color:#fbbf24;padding:0 4px;">nazar</strong>
+        <button id="inspect">Pick</button>
+        <button id="vp-desktop">1440</button>
+        <button id="vp-mobile">390</button>
+        <button id="toggle-drawer">Notes (0)</button>
+      </div>
+    `;
+    document.documentElement.appendChild(host);
+
+    const box = shadow.getElementById('box');
+    const tag = shadow.getElementById('tag');
+    const drawer = shadow.getElementById('drawer');
+    const btnInspect = shadow.getElementById('inspect');
+    const btnDesktop = shadow.getElementById('vp-desktop');
+    const btnMobile = shadow.getElementById('vp-mobile');
+    const btnDrawer = shadow.getElementById('toggle-drawer');
+
+    function syncButtons() {
+      btnInspect.className = inspecting ? 'active' : '';
+      btnDesktop.className = currentViewport === 'desktop' ? 'active' : '';
+      btnMobile.className = currentViewport === 'mobile' ? 'active' : '';
+      btnDrawer.textContent = 'Notes (' + pendingItems.length + ')';
+      drawer.style.display = drawerOpen ? 'block' : 'none';
+    }
+
+    function renderDrawer() {
+      drawer.innerHTML = '';
+      if (!pendingItems.length) {
+        const empty = document.createElement('div');
+        empty.className = 'muted';
+        empty.textContent = 'No feedback notes yet. Click Pick and click any element.';
+        drawer.appendChild(empty);
+        return;
+      }
+      for (const item of pendingItems) {
+        const card = document.createElement('div');
+        card.className = 'item';
+        const title = document.createElement('div');
+        title.innerHTML = '<strong>' + item.id + '</strong> · ' + item.viewport + ' · <span class="muted">' + item.status + '</span>';
+        const sel = document.createElement('div');
+        sel.className = 'muted';
+        sel.textContent = item.selector + ' (' + item.width + '×' + item.height + ')';
+        const msg = document.createElement('div');
+        msg.style.marginTop = '4px';
+        msg.textContent = item.comment;
+        card.append(title, sel, msg);
+        if (item.status !== 'approved' && item.status !== 'rejected') {
+          const acts = document.createElement('div');
+          acts.className = 'actions';
+          const ok = document.createElement('button');
+          ok.className = 'ok';
+          ok.textContent = 'Approve';
+          ok.onclick = () => emit({ kind: 'decide', id: item.id, status: 'approved', note: '' });
+          const no = document.createElement('button');
+          no.className = 'no';
+          no.textContent = 'Reject';
+          no.onclick = () => emit({ kind: 'decide', id: item.id, status: 'rejected', note: '' });
+          acts.append(ok, no);
+          card.appendChild(acts);
+        }
+        drawer.appendChild(card);
+      }
+    }
+
+    window.__nazarSetItems = (items) => {
+      pendingItems = Array.isArray(items) ? items : [];
+      syncButtons();
+      renderDrawer();
+    };
+
+    window.__nazarSetViewport = (vp) => {
+      currentViewport = vp;
+      syncButtons();
+    };
+
+    function closePopover() {
+      if (popover) { popover.remove(); popover = null; }
+    }
+
+    function openPopover(el, rect) {
+      closePopover();
+      const sel = selectorFor(el);
+      const pop = document.createElement('div');
+      pop.className = 'pop';
+      const left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - 300));
+      const top = Math.min(Math.max(8, rect.bottom + 8), Math.max(8, window.innerHeight - 170));
+      pop.style.left = left + 'px';
+      pop.style.top = top + 'px';
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = sel + ' (' + Math.round(rect.width) + '×' + Math.round(rect.height) + ')';
+      const ta = document.createElement('textarea');
+      ta.placeholder = 'Describe the change you want...';
+      const row = document.createElement('div');
+      row.className = 'row';
+      const cancel = document.createElement('button');
+      cancel.className = 'ghost';
+      cancel.textContent = 'Cancel';
+      cancel.onclick = closePopover;
+      const save = document.createElement('button');
+      save.textContent = 'Save';
+      save.onclick = () => {
+        const comment = ta.value.trim();
+        if (!comment) return;
+        emit({
+          kind: 'comment',
+          selector: sel,
+          tag: el.tagName.toLowerCase(),
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          viewport: currentViewport,
+          comment: comment,
+        });
+        inspecting = false;
+        box.style.display = 'none';
+        tag.style.display = 'none';
+        closePopover();
+        syncButtons();
+      };
+      row.append(cancel, save);
+      pop.append(meta, ta, row);
+      shadow.appendChild(pop);
+      popover = pop;
+      ta.focus();
+    }
+
+    btnInspect.onclick = (e) => {
+      e.stopPropagation();
+      inspecting = !inspecting;
+      if (!inspecting) { box.style.display = 'none'; tag.style.display = 'none'; closePopover(); }
+      syncButtons();
+    };
+    btnDesktop.onclick = (e) => {
+      e.stopPropagation();
+      currentViewport = 'desktop';
+      emit({ kind: 'viewport', viewport: 'desktop' });
+      syncButtons();
+    };
+    btnMobile.onclick = (e) => {
+      e.stopPropagation();
+      currentViewport = 'mobile';
+      emit({ kind: 'viewport', viewport: 'mobile' });
+      syncButtons();
+    };
+    btnDrawer.onclick = (e) => {
+      e.stopPropagation();
+      drawerOpen = !drawerOpen;
+      renderDrawer();
+      syncButtons();
+    };
+
+    document.addEventListener('mousemove', (e) => {
+      if (!inspecting || popover) return;
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      if (!el || el === host || host.contains(el)) return;
+      hovered = el;
+      const r = el.getBoundingClientRect();
+      box.style.display = 'block';
+      box.style.left = r.left + 'px';
+      box.style.top = r.top + 'px';
+      box.style.width = r.width + 'px';
+      box.style.height = r.height + 'px';
+      tag.style.display = 'block';
+      tag.style.left = Math.max(4, r.left) + 'px';
+      tag.style.top = Math.max(4, r.top - 24) + 'px';
+      tag.textContent = el.tagName.toLowerCase() + ' ' + Math.round(r.width) + '×' + Math.round(r.height);
+    }, true);
+
+    document.addEventListener('click', (e) => {
+      if (!inspecting || popover) return;
+      if (e.target === host || host.contains(e.target)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const el = hovered || e.target;
+      if (!el) return;
+      openPopover(el, el.getBoundingClientRect());
+    }, true);
+
+    syncButtons();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mount);
+  } else {
+    mount();
+  }
+})();"#

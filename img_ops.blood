@@ -1,0 +1,258 @@
+/// Pure-Blood PNG cropping, visual diffing, and issue-box annotation powered by Blood's `image` package.
+namespace nazar
+
+/// Bounding box in image pixel coordinates.
+@derive(std.Json, std.Show, std.Eq, Copy)
+pub struct PixelRect {
+    pub x: u32,
+    pub y: u32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Summary of comparing two screenshots pixel by pixel.
+@derive(std.Json, std.Show)
+pub struct VisualDiffReport {
+    pub before_path: str,
+    pub after_path: str,
+    pub diff_path: str,
+    pub width: u32,
+    pub height: u32,
+    pub total_pixels: u64,
+    pub mismatched_pixels: u64,
+    pub changed_percent: f64,
+    pub max_delta: u8,
+    pub dirty: Option<PixelRect>,
+}
+
+/// Default decode caps large enough for full-page desktop screenshots (up to 40M pixels).
+priv fn nazar_image_caps() -> image.Caps {
+    image.Caps {
+        max_pixels: 40_000_000,
+        max_chunks: 4096,
+    }
+}
+
+/// Clamps an i64 coordinate safely into `0..=limit`.
+priv fn clamp_coord(v: i64, limit: u32) -> u32 {
+    if v <= 0 {
+        0
+    } else if v.to_u64() >= limit.to_u64() {
+        limit
+    } else {
+        v.to_u32()
+    }
+}
+
+/// Decodes PNG bytes into an RGBA8 `image.Image`.
+pub fn decode_png(png_bytes: [u8]) -> image.Image fails { NazarError } {
+    try {
+        image.png_decode(png_bytes, nazar_image_caps(), .Libpng)?
+    } catch {
+        err => fail NazarError.Io { message: "png decode failed: ${std.text.show(err)}" },
+    }
+}
+
+/// Crops a PNG around `(x, y, w, h)` with padding `pad` pixels on every side and returns PNG bytes.
+pub fn crop_element_png(
+    png_bytes: [u8],
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    pad: i64,
+) -> Vec<u8> fails { NazarError } {
+    let img = decode_png(png_bytes)?
+    let x0 = clamp_coord(x - pad, img.w)
+    let y0 = clamp_coord(y - pad, img.h)
+    let x1 = clamp_coord(x + w + pad, img.w)
+    let y1 = clamp_coord(y + h + pad, img.h)
+    let cw = if x1 > x0 { x1 - x0 } else { 1 }
+    let ch = if y1 > y0 { y1 - y0 } else { 1 }
+    let cw_final = if x0 + cw > img.w { img.w - x0 } else { cw }
+    let ch_final = if y0 + ch > img.h { img.h - y0 } else { ch }
+
+    let out_len = cw_final.to_u64() * ch_final.to_u64() * 4
+    let out_pixels: Vec<u8> = Vec.with_capacity(out_len)
+    for row in 0..ch_final {
+        let src_y = (y0 + row).to_u64()
+        let src_off = (src_y * img.w.to_u64() + x0.to_u64()) * 4
+        let row_bytes = cw_final.to_u64() * 4
+        for b in 0..row_bytes {
+            out_pixels.push(img.pixels[src_off + b])
+        }
+    }
+    let cropped = image.Image { w: cw_final, h: ch_final, pixels: out_pixels }
+    try {
+        image.png_encode(cropped)?
+    } catch {
+        err => fail NazarError.Io { message: "png crop encode failed: ${std.text.show(err)}" },
+    }
+}
+
+/// Draws a solid border rectangle on an RGBA8 pixel buffer (clamped to image bounds).
+priv fn draw_rect_outline(
+    mut pixels: Vec<u8>,
+    img_w: u32,
+    img_h: u32,
+    rect: PixelRect,
+    thickness: u32,
+    r: u8,
+    g: u8,
+    b: u8,
+) {
+    if rect.w == 0 || rect.h == 0 || img_w == 0 || img_h == 0 {
+        return
+    }
+    let x0 = if rect.x < img_w { rect.x } else { img_w - 1 }
+    let y0 = if rect.y < img_h { rect.y } else { img_h - 1 }
+    let x1 = if rect.x + rect.w < img_w { rect.x + rect.w } else { img_w - 1 }
+    let y1 = if rect.y + rect.h < img_h { rect.y + rect.h } else { img_h - 1 }
+
+    for t in 0..thickness {
+        let ty_top = if y0 + t <= y1 { y0 + t } else { y1 }
+        let ty_bot = if y1 >= t && y1 - t >= y0 { y1 - t } else { y0 }
+        for x in x0..=x1 {
+            let idx_top = (ty_top.to_u64() * img_w.to_u64() + x.to_u64()) * 4
+            pixels[idx_top] = r
+            pixels[idx_top + 1] = g
+            pixels[idx_top + 2] = b
+            pixels[idx_top + 3] = 255
+            let idx_bot = (ty_bot.to_u64() * img_w.to_u64() + x.to_u64()) * 4
+            pixels[idx_bot] = r
+            pixels[idx_bot + 1] = g
+            pixels[idx_bot + 2] = b
+            pixels[idx_bot + 3] = 255
+        }
+        let tx_l = if x0 + t <= x1 { x0 + t } else { x1 }
+        let tx_r = if x1 >= t && x1 - t >= x0 { x1 - t } else { x0 }
+        for y in y0..=y1 {
+            let idx_l = (y.to_u64() * img_w.to_u64() + tx_l.to_u64()) * 4
+            pixels[idx_l] = r
+            pixels[idx_l + 1] = g
+            pixels[idx_l + 2] = b
+            pixels[idx_l + 3] = 255
+            let idx_r = (y.to_u64() * img_w.to_u64() + tx_r.to_u64()) * 4
+            pixels[idx_r] = r
+            pixels[idx_r + 1] = g
+            pixels[idx_r + 2] = b
+            pixels[idx_r + 3] = 255
+        }
+    }
+}
+
+/// Annotates a screenshot with amber/red boxes around overflowing or off-screen elements.
+pub fn annotate_png_boxes(png_bytes: [u8], boxes: [PixelRect]) -> Vec<u8> fails { NazarError } {
+    let img = decode_png(png_bytes)?
+    let w = img.w
+    let h = img.h
+    let pixels = img.pixels
+    for rect in boxes {
+        draw_rect_outline(mut pixels, w, h, rect, 3, 245, 158, 11)
+    }
+    let out = image.Image { w, h, pixels }
+    try {
+        image.png_encode(out)?
+    } catch {
+        err => fail NazarError.Io { message: "annotated png encode failed: ${std.text.show(err)}" },
+    }
+}
+
+/// Computes absolute channel delta for a single pixel pair.
+priv fn pixel_delta(a: [u8], b: [u8], off: u64) -> u8 {
+    let mut_max: u8 = 0
+    for c in 0..4 {
+        let va = a[off + c]
+        let vb = b[off + c]
+        let d = if va >= vb { va - vb } else { vb - va }
+        if d > mut_max {
+            mut_max = d
+        }
+    }
+    mut_max
+}
+
+/// Compares two PNG images using Blood's `image.diff`, writes a visual diff PNG if `diff_out_path`
+/// is non-empty, and returns the percentage of changed pixels and dirty bounding box.
+pub fn diff_png_files(
+    before_path: str,
+    after_path: str,
+    diff_out_path: str,
+    tolerance: u8,
+) -> VisualDiffReport
+    needs { std.sys.Fs }
+    fails { NazarError } {
+    let before_bytes = try { std.sys.Fs.read(before_path)? } catch {
+        err => fail io_error("read before png", err),
+    }
+    let after_bytes = try { std.sys.Fs.read(after_path)? } catch {
+        err => fail io_error("read after png", err),
+    }
+    let before = decode_png(before_bytes)?
+    let after = decode_png(after_bytes)?
+    if before.w != after.w || before.h != after.h {
+        fail NazarError.Json {
+            message: "image size mismatch: before=${before.w}x${before.h} vs after=${after.w}x${after.h}",
+        }
+    }
+    let report = try {
+        image.diff(before, after, image.DiffOptions { tolerance })?
+    } catch {
+        err => fail NazarError.Io { message: "image.diff failed: ${std.text.show(err)}" },
+    }
+    let total = report.total_pixels()
+    let mismatched = report.mismatched
+    let pct = if total > 0 {
+        (mismatched.to_f64() * 100.0) / total.to_f64()
+    } else {
+        0.0
+    }
+    let dirty: Option<PixelRect> = match report.dirty {
+        .Some(r) => .Some(PixelRect { x: r.x, y: r.y, w: r.w, h: r.h }),
+        .None => .None,
+    }
+
+    if diff_out_path.len() > 0 {
+        let diff_pixels: Vec<u8> = Vec.with_capacity(before.pixels.len())
+        let npix = before.w.to_u64() * before.h.to_u64()
+        for p in 0..npix {
+            let off = p * 4
+            let d = pixel_delta(before.pixels, after.pixels, off)
+            if d > tolerance {
+                // Highlight changed pixels in vivid magenta/red.
+                diff_pixels.push(255)
+                diff_pixels.push(45)
+                diff_pixels.push(95)
+                diff_pixels.push(255)
+            } else {
+                // Dim unchanged pixels so changes pop immediately.
+                diff_pixels.push(after.pixels[off] / 3)
+                diff_pixels.push(after.pixels[off + 1] / 3)
+                diff_pixels.push(after.pixels[off + 2] / 3)
+                diff_pixels.push(255)
+            }
+        }
+        let diff_img = image.Image { w: before.w, h: before.h, pixels: diff_pixels }
+        let encoded = try { image.png_encode(diff_img)? } catch {
+            err => fail NazarError.Io { message: "diff png encode failed: ${std.text.show(err)}" },
+        }
+        try {
+            std.sys.Fs.write(diff_out_path, encoded)?
+        } catch {
+            err => fail io_error("write diff png", err),
+        }
+    }
+
+    VisualDiffReport {
+        before_path: before_path.clone(),
+        after_path: after_path.clone(),
+        diff_path: diff_out_path.clone(),
+        width: before.w,
+        height: before.h,
+        total_pixels: total,
+        mismatched_pixels: mismatched,
+        changed_percent: pct,
+        max_delta: report.max_delta,
+        dirty,
+    }
+}

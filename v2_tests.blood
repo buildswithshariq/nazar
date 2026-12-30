@@ -1,0 +1,153 @@
+/// Tests for v2 upgrades: image crop/diff/annotate, ignore rules, viewports, actions, audit, split dashboard, and live status.
+namespace nazar
+
+/// Builds a tiny solid-color RGBA PNG in memory using Blood's `image.png_encode`.
+priv fn make_solid_png(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    let count = w.to_u64() * h.to_u64()
+    for _ in 0..count {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255)
+    }
+    image.png_encode(image.Image { w, h, pixels })?
+}
+
+test "crop_element_png and annotate_png_boxes preserve valid PNG dimensions" {
+    let png = make_solid_png(200, 120, 16, 24, 32)?
+    let cropped = crop_element_png(png, 40, 20, 50, 30, 10)?
+    let dec_crop = decode_png(cropped)?
+    assert dec_crop.w == 70
+    assert dec_crop.h == 50
+
+    let ann = annotate_png_boxes(png, [PixelRect { x: 10, y: 10, w: 60, h: 40 }])?
+    let dec_ann = decode_png(ann)?
+    assert dec_ann.w == 200
+    assert dec_ann.h == 120
+}
+
+test "diff_png_files reports 0 percent for identical PNGs and highlights changed pixels" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nazar-diff-")?
+        defer {
+            let closed = try {
+                tmp.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = closed
+        }
+        let p_a = std.path.join(tmp.path(), "a.png")
+        let p_b = std.path.join(tmp.path(), "b.png")
+        let p_diff = std.path.join(tmp.path(), "diff.png")
+
+        let a = make_solid_png(20, 20, 0, 0, 0)?
+        let b = make_solid_png(20, 20, 0, 0, 0)?
+        std.sys.Fs.write(p_a, a)?
+        std.sys.Fs.write(p_b, b)?
+
+        let same = diff_png_files(p_a, p_b, p_diff, 0)?
+        assert same.mismatched_pixels == 0
+        assert same.changed_percent == 0.0
+
+        // Flip 10 pixels (top-left half row) in b2.
+        let pixels: Vec<u8> = Vec.with_capacity(20 * 20 * 4)
+        for i in 0..400 {
+            if i < 10 {
+                pixels.push(255)
+                pixels.push(255)
+                pixels.push(255)
+                pixels.push(255)
+            } else {
+                pixels.push(0)
+                pixels.push(0)
+                pixels.push(0)
+                pixels.push(255)
+            }
+        }
+        let b2 = image.png_encode(image.Image { w: 20, h: 20, pixels })?
+        std.sys.Fs.write(p_b, b2)?
+
+        let changed = diff_png_files(p_a, p_b, p_diff, 2)?
+        assert changed.mismatched_pixels == 10
+        assert changed.total_pixels == 400
+        assert changed.changed_percent > 2.4 && changed.changed_percent < 2.6
+        assert std.sys.Fs.exists(p_diff)?
+    }
+}
+
+test "ignore rules suppress 401 and ignored domains" {
+    let issues: Vec<NetworkIssue> = [
+        NetworkIssue { url: "https://api.example.com/me", status: 401, reason: "Unauthorized", resource_type: "XHR", source_frame: "" },
+        NetworkIssue { url: "https://analytics.tracker.io/p", status: 500, reason: "Err", resource_type: "Script", source_frame: "" },
+        NetworkIssue { url: "https://app.example.com/data", status: 500, reason: "Boom", resource_type: "Fetch", source_frame: "" },
+    ]
+    let cfg = IgnoreConfig { ignore_401: true, ignore_domains: ["tracker.io"] }
+    let kept = filter_network_issues(issues, cfg)
+    assert kept.len() == 1
+    assert kept[0].url == "https://app.example.com/data"
+}
+
+test "parses viewports, actions JSON, and quality audit JSON" {
+    let vps = parse_viewports_spec("390, 768, 1280, 1440")?
+    assert vps.len() == 4
+    assert vps[1] == 768
+
+    let acts = parse_actions_json("[{\"kind\":\"click\",\"selector\":\"#btn\"},{\"kind\":\"scroll\",\"y\":400}]")?
+    assert acts.len() == 2
+    assert acts[0].kind == "click"
+    assert acts[0].selector == "#btn"
+    assert acts[1].y == 400
+
+    let audit = parse_quality_audit("{\"has_viewport_meta\":true,\"webgl_available\":false,\"missing_alt_images\":2,\"unlabeled_inputs\":1,\"empty_buttons_links\":0,\"heading_skips\":1,\"low_contrast_count\":3,\"small_tap_targets\":4,\"unloaded_fonts\":[\"Roboto\"],\"below_fold_ctas\":[\"Sign in\"]}")?
+    assert audit.has_viewport_meta
+    assert !audit.webgl_available
+    assert audit.missing_alt_images == 2
+    assert audit.unloaded_fonts.len() == 1
+    assert audit.below_fold_ctas[0] == "Sign in"
+}
+
+test "live_status and write_split_dashboard track state cleanly" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nazar-status-")?
+        defer {
+            let closed = try {
+                tmp.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = closed
+        }
+        let dir = tmp.path()
+        let dash = write_split_dashboard(dir, "http://127.0.0.1:4173/")?
+        assert std.sys.Fs.exists(dash)?
+        let _ = add_feedback_item(dir, "http://127.0.0.1:4173/", "#cta", "a", 0, 0, 100, 40, "desktop", "Fix margin", "", 0)?
+        let st = live_status(dir)?
+        assert st.total == 1
+        assert st.pending == 1
+        assert st.split_dashboard == dash
+    }
+}
+
+test "check_url_full runs actions, extra viewport 768px, and quality audit in Chrome" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let html = "data:text/html,<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='margin:0'><button id='go' onclick=\"document.getElementById('out').textContent='clicked'\">Go</button><div id='out'>idle</div><img src='x'></body></html>"
+        let opts = CheckOptions {
+            wait_ms: 150,
+            wait_idle: false,
+            wait_for: "#go",
+            wait_text_gone: "",
+            actions: [UiAction { kind: "click", selector: "#go" }],
+            viewports: [768],
+            ignore: IgnoreConfig {},
+            chrome: ChromeOptions {},
+        }
+        let checks = check_url_full(html, opts)?
+        assert checks.extra_viewports.len() == 1
+        assert checks.extra_viewports[0].inner_width == 768
+        assert checks.audit is .Some(_)
+    }
+}

@@ -1,0 +1,12 @@
+.blood/
+.nazar/
+demo-homepage/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/nazar
+/nazar.new

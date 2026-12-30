@@ -1,0 +1,576 @@
+/// Minimal Chrome DevTools Protocol (CDP) client built on Blood's `http.WsConn`.
+namespace nazar
+
+/// Max frame/message limits so full-page PNG screenshots never truncate.
+priv const CDP_MAX_FRAME_BYTES: u64 = 33_554_432
+priv const CDP_MAX_MESSAGE_BYTES: u64 = 67_108_864
+priv const CDP_MAX_HEADER_BYTES: u64 = 65_536
+
+/// A live CDP connection that sends commands and buffers asynchronous events.
+pub struct CdpClient {
+    priv conn: http.WsConn,
+    priv next_id: u64,
+    priv events: Vec<str>,
+}
+
+/// JSON-quotes a string safely using Blood's `std.json.push_str_with`.
+pub fn json_quote(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
+    out.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// Builds a CDP JSON-RPC command frame with optional flattened `sessionId`.
+pub fn build_command_json(id: u64, method: str, params_json: str, session_id: Option<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"id\":")
+    out.push_u64(id)
+    out.push_str(",\"method\":")
+    std.json.push_str_with(mut out, method, std.json.PutStrOptions {})
+    out.push_str(",\"params\":")
+    out.push_str(params_json)
+    if session_id is .Some(sid) {
+        out.push_str(",\"sessionId\":")
+        std.json.push_str_with(mut out, sid, std.json.PutStrOptions {})
+    }
+    out.push_str("}")
+    out.to_str() catch { std.Malformed { .. } => "{}" }
+}
+
+/// Returns the CDP error message string if `resp_json` contains an `"error"` object.
+pub fn extract_error_msg(resp_json: str) -> Option<str> {
+    let raw = std.bytes.of_str(resp_json)
+    let cur = std.json.Cursor.new(raw)
+    let err_opt = try { cur.opt_field("error")? } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if err_opt is .Some(err_cur) {
+        let msg = try { err_cur.str_or("message", "unknown CDP error")? } catch {
+            std.json.Bad { .. } => "unknown CDP error",
+        }
+        .Some(msg)
+    } else {
+        .None
+    }
+}
+
+/// Extracts a string field from `resp_json.result.<field>`.
+pub fn extract_result_str(resp_json: str, field: str) -> str fails { NazarError } {
+    let raw = std.bytes.of_str(resp_json)
+    let cur = std.json.Cursor.new(raw)
+    try {
+        cur.field("result")?.field(field)?.as_str()?
+    } catch {
+        err => fail NazarError.Json { message: "missing result.$field: ${err.format()}" },
+    }
+}
+
+/// Extracts the numeric `"id"` from a CDP message if present.
+priv fn message_id(msg_json: str) -> Option<u64> {
+    let raw = std.bytes.of_str(msg_json)
+    let cur = std.json.Cursor.new(raw)
+    try { cur.opt_u64("id")? } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Checks whether a buffered CDP event matches `method` and optional `session_id`.
+pub fn event_matches(ev_json: str, want_method: str, want_session: Option<str>) -> bool {
+    let raw = std.bytes.of_str(ev_json)
+    let cur = std.json.Cursor.new(raw)
+    let method = try { cur.opt_str("method")? } catch {
+        std.json.Bad { .. } => return false,
+    }
+    let .Some(m) = method else { return false }
+    if m != want_method {
+        return false
+    }
+    if want_session is .Some(ws) {
+        let sid = try { cur.opt_str("sessionId")? } catch {
+            std.json.Bad { .. } => return false,
+        }
+        match sid {
+            .Some(s) => s == ws,
+            .None => false,
+        }
+    } else {
+        true
+    }
+}
+
+/// Computes a monotonic nanosecond deadline `ms` milliseconds from now.
+priv fn deadline_after_ms(ms: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() + (ms * 1_000_000)
+}
+
+/// Opens a CDP WebSocket connection to `ws_url` (loopback `ws://` only).
+pub fn CdpClient.connect(ws_url: str, timeout_ms: u64) -> CdpClient
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { NazarError } {
+    let config = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        connect_timeout_ms: timeout_ms,
+        client: http.WsClientConfig {
+            max_frame_bytes: CDP_MAX_FRAME_BYTES,
+            max_message_bytes: CDP_MAX_MESSAGE_BYTES,
+            max_header_bytes: CDP_MAX_HEADER_BYTES,
+            auto_pong: true,
+        },
+    }
+    let conn = try { http.WsConn.connect(ws_url, [], .None, config)? } catch {
+        err => fail NazarError.TransportError { why: std.text.show(err) },
+    }
+    CdpClient { conn, next_id: 1, events: [] }
+}
+
+/// Sends a CDP command and waits for its matching response, buffering interleaved events.
+pub fn CdpClient.send(
+    mut c: CdpClient,
+    method: str,
+    params_json: str,
+    session_id: Option<str>,
+    timeout_ms: u64,
+) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let id = c.next_id
+    c.next_id += 1
+    let payload = build_command_json(id, method, params_json, session_id)
+    let deadline = deadline_after_ms(timeout_ms)
+    try { c.conn.send_text(payload, deadline)? } catch {
+        err => fail NazarError.TransportError { why: "send $method failed: ${std.text.show(err)}" },
+    }
+    loop {
+        let ev_opt = try { c.conn.next_event(deadline)? } catch {
+            err => fail NazarError.TransportError { why: "recv $method failed: ${std.text.show(err)}" },
+        }
+        let .Some(ev) = ev_opt else {
+            fail NazarError.Timeout { what: "waiting for CDP response to $method" }
+        }
+        match move ev {
+            .Message(.Text(text)) => {
+                if message_id(text) is .Some(got_id) {
+                    if got_id == id {
+                        if extract_error_msg(text) is .Some(msg) {
+                            fail NazarError.CdpError { method: method.clone(), message: msg }
+                        }
+                        break text
+                    }
+                    c.events.push(move text)
+                } else {
+                    c.events.push(move text)
+                }
+            },
+            .Closed(_) => fail NazarError.TransportError { why: "CDP WebSocket closed while waiting for $method" },
+            _ => continue,
+        }
+    }
+}
+
+/// Opens a new browser tab at `url` and returns its `targetId`.
+pub fn CdpClient.create_target(mut c: CdpClient, url: str, timeout_ms: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let params = "{\"url\":${json_quote(url)}}"
+    let resp = c.send("Target.createTarget", params, .None, timeout_ms)?
+    extract_result_str(resp, "targetId")?
+}
+
+/// Attaches to a tab with flattened session messaging and returns its `sessionId`.
+pub fn CdpClient.attach_to_target(mut c: CdpClient, target_id: str, timeout_ms: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let params = "{\"targetId\":${json_quote(target_id)},\"flatten\":true}"
+    let resp = c.send("Target.attachToTarget", params, .None, timeout_ms)?
+    extract_result_str(resp, "sessionId")?
+}
+
+/// Closes a browser tab (best-effort).
+pub fn CdpClient.close_target(mut c: CdpClient, target_id: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let params = "{\"targetId\":${json_quote(target_id)}}"
+    let ok = try {
+        let _ = c.send("Target.closeTarget", params, .None, timeout_ms)?
+        true
+    } catch {
+        err => {
+            let _ = describe_error(err)
+            false
+        },
+    }
+    let _ = ok
+}
+
+/// Enables the CDP `Page` domain so load events are emitted.
+pub fn CdpClient.enable_page(mut c: CdpClient, session_id: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let _ = c.send("Page.enable", "{}", .Some(session_id.clone()), timeout_ms)?
+}
+
+/// Enables the CDP `Runtime` domain so console errors and uncaught exceptions are emitted.
+pub fn CdpClient.enable_runtime(mut c: CdpClient, session_id: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let _ = c.send("Runtime.enable", "{}", .Some(session_id.clone()), timeout_ms)?
+}
+
+/// Enables the CDP `Network` domain so failed requests and HTTP error responses are emitted.
+pub fn CdpClient.enable_network(mut c: CdpClient, session_id: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let _ = c.send("Network.enable", "{}", .Some(session_id.clone()), timeout_ms)?
+}
+
+/// Registers a JS binding (`window.<name>(payload)`) that delivers events via `Runtime.bindingCalled`.
+pub fn CdpClient.add_binding(mut c: CdpClient, session_id: str, name: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let params = "{\"name\":${json_quote(name)}}"
+    let _ = c.send("Runtime.addBinding", params, .Some(session_id.clone()), timeout_ms)?
+}
+
+/// Injects JavaScript to run automatically on every new document load in this tab.
+pub fn CdpClient.add_init_script(mut c: CdpClient, session_id: str, source: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let params = "{\"source\":${json_quote(source)}}"
+    let _ = c.send("Page.addScriptToEvaluateOnNewDocument", params, .Some(session_id.clone()), timeout_ms)?
+}
+
+/// Reloads the current page in `session_id`.
+pub fn CdpClient.reload(mut c: CdpClient, session_id: str, ignore_cache: bool, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let ic = if ignore_cache { "true" } else { "false" }
+    let params = "{\"ignoreCache\":$ic}"
+    let _ = c.send("Page.reload", params, .Some(session_id.clone()), timeout_ms)?
+}
+
+/// Extracts a string value returned by `Runtime.evaluate` (`result.result.value`).
+pub fn extract_eval_string(resp_json: str) -> str fails { NazarError } {
+    let raw = std.bytes.of_str(resp_json)
+    let cur = std.json.Cursor.new(raw)
+    let result = try { cur.field("result")? } catch {
+        err => fail NazarError.Json { message: "missing eval result: ${err.format()}" },
+    }
+    let exc_opt = try { result.opt_field("exceptionDetails")? } catch {
+        std.json.Bad { .. } => .None,
+    }
+    if exc_opt is .Some(exc) {
+        let text = try { exc.str_or("text", "JS exception")? } catch {
+            std.json.Bad { .. } => "JS exception",
+        }
+        fail NazarError.CdpError { method: "Runtime.evaluate", message: text }
+    }
+    try {
+        result.field("result")?.field("value")?.as_str()?
+    } catch {
+        err => fail NazarError.Json { message: "expected string eval result: ${err.format()}" },
+    }
+}
+
+/// Evaluates JavaScript in the page and returns its string value (`JSON.stringify(...)` recommended).
+pub fn CdpClient.eval_js_str(mut c: CdpClient, session_id: str, expression: str, timeout_ms: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let params = "{\"expression\":${json_quote(expression)},\"returnByValue\":true,\"awaitPromise\":true}"
+    let resp = c.send("Runtime.evaluate", params, .Some(session_id.clone()), timeout_ms)?
+    extract_eval_string(resp)?
+}
+
+/// Reads incoming CDP events until `wait_ms` expires and returns them along with buffered events.
+pub fn CdpClient.poll_events(mut c: CdpClient, wait_ms: u64) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let deadline = deadline_after_ms(wait_ms)
+    loop {
+        if std.sys.Clock.now() >= deadline {
+            break
+        }
+        let ev_opt = try { c.conn.next_event(deadline)? } catch {
+            err => {
+                let s = std.text.ascii_lower_str(std.text.show(err))
+                if s.contains("timed out") || s.contains("timeout") || s.contains("wouldblock") {
+                    break
+                }
+                fail NazarError.TransportError { why: "poll_events failed: $s" }
+            },
+        }
+        let .Some(ev) = ev_opt else { break }
+        match move ev {
+            .Message(.Text(text)) => c.events.push(move text),
+            .Closed(_) => break,
+            _ => continue,
+        }
+    }
+    std.mem.replace(mut c.events, [])
+}
+
+/// Sets the emulated viewport size and mobile flag via `Emulation.setDeviceMetricsOverride`.
+pub fn CdpClient.set_viewport(
+    mut c: CdpClient,
+    session_id: str,
+    width: u64,
+    height: u64,
+    mobile: bool,
+    device_scale_factor: u64,
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let mobile_s = if mobile { "true" } else { "false" }
+    let params = "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":$device_scale_factor,\"mobile\":$mobile_s}"
+    let _ = c.send("Emulation.setDeviceMetricsOverride", params, .Some(session_id.clone()), timeout_ms)?
+}
+
+/// Navigates the tab to `url`.
+pub fn CdpClient.navigate(mut c: CdpClient, session_id: str, url: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let params = "{\"url\":${json_quote(url)}}"
+    let _ = c.send("Page.navigate", params, .Some(session_id.clone()), timeout_ms)?
+}
+
+/// Waits until `Page.loadEventFired` arrives for `session_id` (checking buffered events first).
+pub fn CdpClient.wait_for_load(mut c: CdpClient, session_id: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    for ev in c.events {
+        if event_matches(ev, "Page.loadEventFired", .Some(session_id.clone())) {
+            return
+        }
+    }
+    let deadline = deadline_after_ms(timeout_ms)
+    loop {
+        let ev_opt = try { c.conn.next_event(deadline)? } catch {
+            err => fail NazarError.TransportError { why: "waiting for load failed: ${std.text.show(err)}" },
+        }
+        let .Some(ev) = ev_opt else {
+            fail NazarError.Timeout { what: "waiting for Page.loadEventFired" }
+        }
+        match move ev {
+            .Message(.Text(text)) => {
+                let matched = event_matches(text, "Page.loadEventFired", .Some(session_id.clone()))
+                c.events.push(move text)
+                if matched {
+                    return
+                }
+            },
+            .Closed(_) => fail NazarError.TransportError { why: "CDP WebSocket closed while waiting for page load" },
+            _ => continue,
+        }
+    }
+}
+
+/// Captures a PNG screenshot of the current tab and returns decoded PNG bytes.
+pub fn CdpClient.capture_screenshot_png(
+    mut c: CdpClient,
+    session_id: str,
+    full_page: bool,
+    timeout_ms: u64,
+) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let params = if full_page {
+        "{\"format\":\"png\",\"captureBeyondViewport\":true}"
+    } else {
+        "{\"format\":\"png\"}"
+    }
+    let resp = c.send("Page.captureScreenshot", params, .Some(session_id.clone()), timeout_ms)?
+    let b64 = extract_result_str(resp, "data")?
+    try {
+        std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)?
+    } catch {
+        err => fail NazarError.Json { message: "invalid base64 screenshot data at byte ${err.at}" },
+    }
+}
+
+/// Returns and clears all buffered CDP events (used by error/network checks in Step 2).
+pub fn CdpClient.drain_events(mut c: CdpClient) -> Vec<str> {
+    std.mem.replace(mut c.events, [])
+}
+
+/// One interactive browser step executed before screenshots/checks (`click`, `type`, `scroll`, `hover`, `wait`).
+@derive(std.Json, std.Show, std.Eq)
+pub struct UiAction {
+    pub kind: str,
+    pub selector: str = "",
+    pub text: str = "",
+    pub x: i64 = 0,
+    pub y: i64 = 0,
+    pub ms: u64 = 0,
+}
+
+/// Parses a JSON array of `UiAction` steps (returns empty list when input is blank).
+pub fn parse_actions_json(raw: str) -> Vec<UiAction> fails { NazarError } {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 {
+        return []
+    }
+    try {
+        std.json.decode<Vec<UiAction>>(trimmed)?
+    } catch {
+        err => fail NazarError.Json { message: "bad actions JSON: ${err.format()}" },
+    }
+}
+
+/// Waits until in-flight network requests stay at 0 for `idle_ms` (bounded by `max_wait_ms`).
+///
+/// Preserves all observed CDP events in `c.events` so console/network checks see everything.
+pub fn CdpClient.wait_for_network_idle(
+    mut c: CdpClient,
+    session_id: str,
+    idle_ms: u64,
+    max_wait_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let inflight: Set<str> = Set.new()
+    let kept: Vec<str> = []
+    let deadline = deadline_after_ms(max_wait_ms)
+    let idle_ns = idle_ms * 1_000_000
+    let last_activity = std.sys.Clock.now()
+
+    loop {
+        let batch = c.poll_events(120)?
+        let now = std.sys.Clock.now()
+        for ev in batch {
+            if event_matches(ev, "Network.requestWillBeSent", .Some(session_id.clone())) {
+                let raw = std.bytes.of_str(ev)
+                let cur = std.json.Cursor.new(raw)
+                let rid = try { cur.field("params")?.str_or("requestId", "")? } catch { std.json.Bad { .. } => "" }
+                if rid.len() > 0 {
+                    inflight.insert(rid)
+                    last_activity = now
+                }
+            } else if event_matches(ev, "Network.loadingFinished", .Some(session_id.clone()))
+                || event_matches(ev, "Network.loadingFailed", .Some(session_id.clone())) {
+                let raw = std.bytes.of_str(ev)
+                let cur = std.json.Cursor.new(raw)
+                let rid = try { cur.field("params")?.str_or("requestId", "")? } catch { std.json.Bad { .. } => "" }
+                if rid.len() > 0 {
+                    let _ = inflight.remove(rid)
+                    last_activity = now
+                }
+            }
+            kept.push(ev.clone())
+        }
+        if inflight.len() == 0 && now >= last_activity && (now - last_activity) >= idle_ns {
+            break
+        }
+        if now >= deadline {
+            break
+        }
+    }
+    for ev in kept {
+        c.events.push(ev.clone())
+    }
+}
+
+/// Polls until `document.querySelector(selector)` exists or `max_wait_ms` expires.
+pub fn CdpClient.wait_for_selector(
+    mut c: CdpClient,
+    session_id: str,
+    selector: str,
+    max_wait_ms: u64,
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let deadline = deadline_after_ms(max_wait_ms)
+    let js = "String(Boolean(document.querySelector(${json_quote(selector)})))"
+    loop {
+        let got = try { c.eval_js_str(session_id, js, timeout_ms)? } catch { _ => "false" }
+        if got == "true" {
+            return
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail NazarError.Timeout { what: "waiting for selector '$selector'" }
+        }
+        std.time.sleep(std.time.millis(150))
+    }
+}
+
+/// Polls until `text` is no longer visible in `document.body.innerText` (ideal for loading spinners).
+pub fn CdpClient.wait_for_text_gone(
+    mut c: CdpClient,
+    session_id: str,
+    text: str,
+    max_wait_ms: u64,
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let deadline = deadline_after_ms(max_wait_ms)
+    let js = "String(!(document.body && document.body.innerText.includes(${json_quote(text)})))"
+    loop {
+        let got = try { c.eval_js_str(session_id, js, timeout_ms)? } catch { _ => "false" }
+        if got == "true" {
+            return
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail NazarError.Timeout { what: "waiting for text '$text' to disappear" }
+        }
+        std.time.sleep(std.time.millis(150))
+    }
+}
+
+/// Executes a sequence of interactive UI actions (`click`, `type`, `scroll`, `hover`, `wait`).
+pub fn CdpClient.run_actions(
+    mut c: CdpClient,
+    session_id: str,
+    actions: [UiAction],
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    for act in actions {
+        if act.kind == "click" {
+            let sel_q = json_quote(act.selector)
+            let js = "(() => { const el = document.querySelector($sel_q); if (!el) return 'missing'; el.scrollIntoView({block:'center'}); el.click(); return 'ok'; })()"
+            let res = c.eval_js_str(session_id, js, timeout_ms)?
+            if res != "ok" {
+                fail NazarError.CdpError { method: "action.click", message: "selector not found: ${act.selector}" }
+            }
+            std.time.sleep(std.time.millis(150))
+        } else if act.kind == "hover" {
+            let sel_q = json_quote(act.selector)
+            let js = "(() => { const el = document.querySelector($sel_q); if (!el) return 'missing'; el.scrollIntoView({block:'center'}); el.dispatchEvent(new MouseEvent('mouseover',{bubbles:true})); el.dispatchEvent(new MouseEvent('mouseenter',{bubbles:true})); return 'ok'; })()"
+            let res = c.eval_js_str(session_id, js, timeout_ms)?
+            if res != "ok" {
+                fail NazarError.CdpError { method: "action.hover", message: "selector not found: ${act.selector}" }
+            }
+            std.time.sleep(std.time.millis(120))
+        } else if act.kind == "type" {
+            let sel_q = json_quote(act.selector)
+            let txt_q = json_quote(act.text)
+            let js = "(() => { const el = document.querySelector($sel_q); if (!el) return 'missing'; el.focus(); const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set; if (setter) setter.call(el, $txt_q); else el.value = $txt_q; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true})); return 'ok'; })()"
+            let res = c.eval_js_str(session_id, js, timeout_ms)?
+            if res != "ok" {
+                fail NazarError.CdpError { method: "action.type", message: "selector not found: ${act.selector}" }
+            }
+            std.time.sleep(std.time.millis(100))
+        } else if act.kind == "scroll" {
+            let js = "(() => { if (${json_quote(act.selector)}.length > 0) { const el = document.querySelector(${json_quote(act.selector)}); if (!el) return 'missing'; el.scrollIntoView({block:'start'}); } else { window.scrollTo(${act.x}, ${act.y}); } return 'ok'; })()"
+            let res = c.eval_js_str(session_id, js, timeout_ms)?
+            if res != "ok" {
+                fail NazarError.CdpError { method: "action.scroll", message: "selector not found: ${act.selector}" }
+            }
+            std.time.sleep(std.time.millis(180))
+        } else if act.kind == "wait" {
+            let ms = if act.ms > 30_000 { 30_000 } else { act.ms }
+            if ms > 0 {
+                std.time.sleep(std.time.millis(ms.to_i64()))
+            }
+        } else {
+            fail NazarError.Json { message: "unknown action kind: ${act.kind}" }
+        }
+    }
+}
+
+/// Closes the CDP WebSocket connection cleanly.
+pub fn CdpClient.close(move c: CdpClient) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    c.conn.close(http.WsClose.normal(), 2_000)
+}

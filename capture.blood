@@ -1,0 +1,252 @@
+/// Step 1: open a URL in Chrome and capture desktop (1440px) and mobile (390px) screenshots.
+namespace nazar
+
+pub const DESKTOP_WIDTH: u64 = 1440
+pub const DESKTOP_HEIGHT: u64 = 900
+pub const MOBILE_WIDTH: u64 = 390
+pub const MOBILE_HEIGHT: u64 = 844
+
+/// Default settle delay (ms) after `Page.loadEventFired` so client-side SPAs can finish rendering.
+pub const DEFAULT_WAIT_MS: u64 = 500
+
+/// Clamps `wait_ms` to a safe bound (`0..=30_000`).
+pub fn clamp_wait_ms(wait_ms: u64) -> u64 {
+    if wait_ms > 30_000 { 30_000 } else { wait_ms }
+}
+
+/// Summary written to stdout (text or JSON) after capturing both screenshots.
+@derive(std.Json, std.Show)
+pub struct CaptureResult {
+    pub url: str,
+    pub desktop_path: str,
+    pub desktop_bytes: u64,
+    pub mobile_path: str,
+    pub mobile_bytes: u64,
+}
+
+/// Checks that a URL uses an allowed scheme for capture (`http://`, `https://`, `file://`, `data:`).
+pub fn validate_capture_url(url: str) fails { NazarError } {
+    if url.starts_with("http://")
+        || url.starts_with("https://")
+        || url.starts_with("file://")
+        || url.starts_with("data:") {
+        return
+    }
+    fail NazarError.InvalidUrl { url: url.clone() }
+}
+
+/// Combined screenshot + error/overflow check report written by `nazar capture`.
+@derive(std.Json, std.Show)
+pub struct CaptureReport {
+    pub url: str,
+    pub desktop_path: str,
+    pub desktop_bytes: u64,
+    pub mobile_path: str,
+    pub mobile_bytes: u64,
+    pub annotated_mobile_path: str = "",
+    pub checks: PageChecks,
+}
+
+/// Converts `OffscreenElement` boxes into `PixelRect` values for annotation.
+priv fn offscreen_to_rects(items: [OffscreenElement]) -> Vec<PixelRect> {
+    let rects: Vec<PixelRect> = []
+    for el in items {
+        let x: u32 = if el.left > 0 { el.left.to_u32() } else { 0 }
+        let y: u32 = if el.top > 0 { el.top.to_u32() } else { 0 }
+        let w: u32 = if el.width > 0 { el.width.to_u32() } else { 1 }
+        let h: u32 = if el.height > 0 { el.height.to_u32() } else { 1 }
+        rects.push(PixelRect { x, y, w, h })
+    }
+    rects
+}
+
+/// Captures desktop/mobile PNGs, runs smart waits/actions, checks, audit, and annotates off-screen boxes.
+pub fn capture_and_check_full(
+    url: str,
+    out_dir: str,
+    full_page: bool,
+    opts: CheckOptions,
+) -> CaptureReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { NazarError } {
+    validate_capture_url(url)?
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        err => fail io_error("create output directory", err),
+    }
+
+    let timeout_ms = opts.chrome.timeout_ms
+    let session = launch_chrome(opts.chrome)?
+    defer session.close()
+
+    let cdp = CdpClient.connect(session.ws_url, timeout_ms)?
+    defer cdp.close()
+
+    let target_id = cdp.create_target("about:blank", timeout_ms)?
+    let sid = cdp.attach_to_target(target_id, timeout_ms)?
+    cdp.enable_page(sid, timeout_ms)?
+    cdp.enable_runtime(sid, timeout_ms)?
+    cdp.enable_network(sid, timeout_ms)?
+
+    // Desktop view (1440x900)
+    cdp.set_viewport(sid, DESKTOP_WIDTH, DESKTOP_HEIGHT, false, 1, timeout_ms)?
+    cdp.navigate(sid, url, timeout_ms)?
+    cdp.wait_for_load(sid, timeout_ms)?
+    settle_and_act(mut cdp, sid, opts, timeout_ms)?
+    let desktop_check = check_current_viewport(mut cdp, sid, "desktop", timeout_ms)?
+    let desktop_png = cdp.capture_screenshot_png(sid, full_page, timeout_ms)?
+    let desktop_bytes = desktop_png.len()
+    let desktop_path = std.path.join(out_dir, "desktop.png")
+    try {
+        std.sys.Fs.write(desktop_path, desktop_png)?
+    } catch {
+        err => fail io_error("write desktop screenshot", err),
+    }
+
+    // Mobile view (390x844)
+    cdp.set_viewport(sid, MOBILE_WIDTH, MOBILE_HEIGHT, true, 1, timeout_ms)?
+    std.time.sleep(std.time.millis(250))
+    let mobile_check = check_current_viewport(mut cdp, sid, "mobile", timeout_ms)?
+    let audit = run_quality_audit(mut cdp, sid, timeout_ms)?
+    let mobile_png = cdp.capture_screenshot_png(sid, full_page, timeout_ms)?
+    let mobile_bytes = mobile_png.len()
+    let mobile_path = std.path.join(out_dir, "mobile.png")
+    let annotated_mobile_path = ""
+    if mobile_check.offscreen.len() > 0 {
+        let ann = try {
+            annotate_png_boxes(mobile_png, offscreen_to_rects(mobile_check.offscreen))?
+        } catch {
+            err => {
+                let _ = describe_error(err)
+                []
+            },
+        }
+        if ann.len() > 0 {
+            let p = std.path.join(out_dir, "mobile-annotated.png")
+            try {
+                std.sys.Fs.write(p, ann)?
+                annotated_mobile_path = p
+            } catch {
+                err => fail io_error("write annotated mobile screenshot", err),
+            }
+        }
+    }
+    try {
+        std.sys.Fs.write(mobile_path, mobile_png)?
+    } catch {
+        err => fail io_error("write mobile screenshot", err),
+    }
+
+    let extra_viewports: Vec<ViewportCheck> = []
+    for w in opts.viewports {
+        if w == DESKTOP_WIDTH || w == MOBILE_WIDTH {
+            continue
+        }
+        let is_mob = w <= 500
+        let h = if is_mob { MOBILE_HEIGHT } else { DESKTOP_HEIGHT }
+        cdp.set_viewport(sid, w, h, is_mob, 1, timeout_ms)?
+        std.time.sleep(std.time.millis(150))
+        extra_viewports.push(check_current_viewport_width(mut cdp, sid, "${w}px", w, timeout_ms)?)
+    }
+
+    let events = cdp.drain_events()
+    let (console_errors, raw_failed) = parse_console_and_network_events(events)
+    let failed_requests = filter_network_issues(raw_failed, opts.ignore)
+    cdp.close_target(target_id, timeout_ms)
+
+    let checks = PageChecks {
+        url: url.clone(),
+        console_errors,
+        failed_requests,
+        desktop: desktop_check,
+        mobile: mobile_check,
+        extra_viewports,
+        audit: .Some(audit),
+    }
+    CaptureReport {
+        url: url.clone(),
+        desktop_path,
+        desktop_bytes,
+        mobile_path,
+        mobile_bytes,
+        annotated_mobile_path,
+        checks,
+    }
+}
+
+/// Captures desktop (1440px) and mobile (390px) screenshots AND runs error/overflow checks in one Chrome session.
+pub fn capture_and_check(
+    url: str,
+    out_dir: str,
+    full_page: bool,
+    wait_ms: u64,
+    opts: ChromeOptions,
+) -> CaptureReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { NazarError } {
+    capture_and_check_full(url, out_dir, full_page, CheckOptions { wait_ms, chrome: clone_chrome_options(opts) })?
+}
+
+/// Launches Chrome, opens `url`, and saves `desktop.png` and `mobile.png` in `out_dir`.
+pub fn capture_url(
+    url: str,
+    out_dir: str,
+    full_page: bool,
+    opts: ChromeOptions,
+) -> CaptureResult
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { NazarError } {
+    validate_capture_url(url)?
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        err => fail io_error("create output directory", err),
+    }
+
+    let timeout_ms = opts.timeout_ms
+    let session = launch_chrome(opts)?
+    defer session.close()
+
+    let cdp = CdpClient.connect(session.ws_url, timeout_ms)?
+    defer cdp.close()
+
+    let target_id = cdp.create_target("about:blank", timeout_ms)?
+    let sid = cdp.attach_to_target(target_id, timeout_ms)?
+    cdp.enable_page(sid, timeout_ms)?
+
+    // Desktop view (1440x900)
+    cdp.set_viewport(sid, DESKTOP_WIDTH, DESKTOP_HEIGHT, false, 1, timeout_ms)?
+    cdp.navigate(sid, url, timeout_ms)?
+    cdp.wait_for_load(sid, timeout_ms)?
+    std.time.sleep(std.time.millis(250))
+    let desktop_png = cdp.capture_screenshot_png(sid, full_page, timeout_ms)?
+    let desktop_bytes = desktop_png.len()
+    let desktop_path = std.path.join(out_dir, "desktop.png")
+    try {
+        std.sys.Fs.write(desktop_path, desktop_png)?
+    } catch {
+        err => fail io_error("write desktop screenshot", err),
+    }
+
+    // Mobile view (390x844)
+    cdp.set_viewport(sid, MOBILE_WIDTH, MOBILE_HEIGHT, true, 1, timeout_ms)?
+    std.time.sleep(std.time.millis(250))
+    let mobile_png = cdp.capture_screenshot_png(sid, full_page, timeout_ms)?
+    let mobile_bytes = mobile_png.len()
+    let mobile_path = std.path.join(out_dir, "mobile.png")
+    try {
+        std.sys.Fs.write(mobile_path, mobile_png)?
+    } catch {
+        err => fail io_error("write mobile screenshot", err),
+    }
+
+    cdp.close_target(target_id, timeout_ms)
+    CaptureResult {
+        url: url.clone(),
+        desktop_path,
+        desktop_bytes,
+        mobile_path,
+        mobile_bytes,
+    }
+}

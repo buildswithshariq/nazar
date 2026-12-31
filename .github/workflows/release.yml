@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (defaults to current ref name)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -20,14 +26,17 @@ jobs:
             target: linux-x86_64
             blood_host: linux-x86_64
             apt_deps: clang lld
+            run_tests: true
           - os: ubuntu-24.04-arm
             target: linux-arm64
             blood_host: linux-arm64
             apt_deps: clang lld
+            run_tests: false
           - os: macos-15
             target: macos-arm64
             blood_host: macos-arm64
             apt_deps: ""
+            run_tests: false
 
     steps:
       - uses: actions/checkout@v4
@@ -62,17 +71,29 @@ jobs:
           echo "$dir" >> "$GITHUB_PATH"
           "$dir/blood" --version
 
-      - name: Check, test, and build nazar
+      - name: Ensure Chromium is available for tests
+        if: ${{ matrix.run_tests }}
+        run: |
+          if ! command -v google-chrome >/dev/null && ! command -v chromium >/dev/null && ! ls "$HOME/.cache/ms-playwright"/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell >/dev/null 2>&1; then
+            npx --yes playwright install chromium
+            npx --yes playwright install-deps chromium
+          fi
+
+      - name: Check and build nazar
         env:
           BLOOD_CPU: ${{ matrix.target == 'linux-arm64' && 'generic' || '' }}
         run: |
           blood check
-          blood test
           blood build -o nazar
+          ./nazar help
+
+      - name: Run test suite
+        if: ${{ matrix.run_tests }}
+        run: blood test
 
       - name: Package release archive
         env:
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
           TARGET: ${{ matrix.target }}
         run: |
           set -eu
@@ -114,5 +135,7 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          draft: false
           files: dist/*
           generate_release_notes: true

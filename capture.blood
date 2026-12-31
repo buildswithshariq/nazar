@@ -35,6 +35,24 @@ pub fn validate_capture_url(url: str) fails { NazarError } {
     fail NazarError.InvalidUrl { url: url.clone() }
 }
 
+/// Compact computed style summary returned when capturing a specific `--selector`.
+@derive(std.Json, std.Show, std.Eq)
+pub struct ElementStyles {
+    pub selector: str,
+    pub display: str,
+    pub position: str,
+    pub width: str,
+    pub height: str,
+    pub padding: str,
+    pub margin: str,
+    pub gap: str,
+    pub font_family: str,
+    pub font_size: str,
+    pub color: str,
+    pub background_color: str,
+    pub z_index: str,
+}
+
 /// Combined screenshot + error/overflow check report written by `nazar capture`.
 @derive(std.Json, std.Show)
 pub struct CaptureReport {
@@ -43,18 +61,73 @@ pub struct CaptureReport {
     pub desktop_bytes: u64,
     pub mobile_path: str,
     pub mobile_bytes: u64,
+    pub desktop_dark_path: str = "",
+    pub mobile_dark_path: str = "",
     pub annotated_mobile_path: str = "",
+    pub element_path: str = "",
+    pub element_styles: Option<ElementStyles> = .None,
     pub checks: PageChecks,
 }
 
-/// Converts `OffscreenElement` boxes into `PixelRect` values for annotation.
-priv fn offscreen_to_rects(items: [OffscreenElement]) -> Vec<PixelRect> {
+/// Measures bounding box (for cropping) and compact computed styles of `selector`.
+priv fn inspect_element_for_capture(
+    mut cdp: CdpClient,
+    session_id: str,
+    selector: str,
+    timeout_ms: u64,
+) -> (i64, i64, i64, i64, f64, ElementStyles)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let sel_q = json_quote(selector)
+    let js = "JSON.stringify((() => { const el = document.querySelector($sel_q); if (!el) return { found: false }; el.scrollIntoView({ block: 'center', inline: 'nearest' }); const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); const vs = (window.visualViewport && window.visualViewport.scale && window.visualViewport.scale > 0) ? window.visualViewport.scale : 1; return { found: true, x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), scale: vs, styles: { selector: $sel_q, display: cs.display, position: cs.position, width: Math.round(r.width) + 'px', height: Math.round(r.height) + 'px', padding: cs.padding, margin: cs.margin, gap: cs.gap, font_family: (cs.fontFamily || '').split(',')[0].trim().replace(/['\"]/g, ''), font_size: cs.fontSize, color: cs.color, background_color: cs.backgroundColor, z_index: cs.zIndex } }; })())"
+    let raw = cdp.eval_js_str(session_id, js, timeout_ms)?
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes)
+    let found = try { cur.bool_or("found", false)? } catch { std.json.Bad { .. } => false }
+    if !found {
+        fail NazarError.CdpError { method: "capture.selector", message: "selector not found: $selector" }
+    }
+    let x = try { cur.i64_or("x", 0)? } catch { std.json.Bad { .. } => 0 }
+    let y = try { cur.i64_or("y", 0)? } catch { std.json.Bad { .. } => 0 }
+    let w = try { cur.i64_or("w", 0)? } catch { std.json.Bad { .. } => 0 }
+    let h = try { cur.i64_or("h", 0)? } catch { std.json.Bad { .. } => 0 }
+    let scale_raw = try { cur.f64_or("scale", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
+    let scale = if scale_raw > 0.0 { scale_raw } else { 1.0 }
+    let st_opt = try { cur.opt_field("styles")? } catch { std.json.Bad { .. } => .None }
+    let .Some(sc) = st_opt else {
+        fail NazarError.Json { message: "missing element styles payload" }
+    }
+    let styles = ElementStyles {
+        selector: try { sc.str_or("selector", selector)? } catch { std.json.Bad { .. } => selector.clone() },
+        display: try { sc.str_or("display", "")? } catch { std.json.Bad { .. } => "" },
+        position: try { sc.str_or("position", "")? } catch { std.json.Bad { .. } => "" },
+        width: try { sc.str_or("width", "")? } catch { std.json.Bad { .. } => "" },
+        height: try { sc.str_or("height", "")? } catch { std.json.Bad { .. } => "" },
+        padding: try { sc.str_or("padding", "")? } catch { std.json.Bad { .. } => "" },
+        margin: try { sc.str_or("margin", "")? } catch { std.json.Bad { .. } => "" },
+        gap: try { sc.str_or("gap", "")? } catch { std.json.Bad { .. } => "" },
+        font_family: try { sc.str_or("font_family", "")? } catch { std.json.Bad { .. } => "" },
+        font_size: try { sc.str_or("font_size", "")? } catch { std.json.Bad { .. } => "" },
+        color: try { sc.str_or("color", "")? } catch { std.json.Bad { .. } => "" },
+        background_color: try { sc.str_or("background_color", "")? } catch { std.json.Bad { .. } => "" },
+        z_index: try { sc.str_or("z_index", "")? } catch { std.json.Bad { .. } => "" },
+    }
+    (x, y, w, h, scale, styles)
+}
+
+/// Converts `OffscreenElement` boxes into `PixelRect` values scaled by `visual_scale`.
+pub fn offscreen_to_rects(items: [OffscreenElement], scale: f64) -> Vec<PixelRect> {
+    let s = if scale > 0.0 { scale } else { 1.0 }
     let rects: Vec<PixelRect> = []
     for el in items {
-        let x: u32 = if el.left > 0 { el.left.to_u32() } else { 0 }
-        let y: u32 = if el.top > 0 { el.top.to_u32() } else { 0 }
-        let w: u32 = if el.width > 0 { el.width.to_u32() } else { 1 }
-        let h: u32 = if el.height > 0 { el.height.to_u32() } else { 1 }
+        let sx = el.left.to_f64() * s
+        let sy = el.top.to_f64() * s
+        let sw = el.width.to_f64() * s
+        let sh = el.height.to_f64() * s
+        let x: u32 = if sx > 0.0 { sx.to_u32() } else { 0 }
+        let y: u32 = if sy > 0.0 { sy.to_u32() } else { 0 }
+        let w: u32 = if sw >= 1.0 { sw.to_u32() } else { 1 }
+        let h: u32 = if sh >= 1.0 { sh.to_u32() } else { 1 }
         rects.push(PixelRect { x, y, w, h })
     }
     rects
@@ -88,6 +161,14 @@ pub fn capture_and_check_full(
     cdp.enable_page(sid, timeout_ms)?
     cdp.enable_runtime(sid, timeout_ms)?
     cdp.enable_network(sid, timeout_ms)?
+    cdp.add_init_script(sid, PERF_OBSERVER_JS, timeout_ms)?
+    if !auth_is_empty(opts.auth) {
+        cdp.apply_auth(sid, url, opts.auth, timeout_ms)?
+    }
+    let primary_scheme = if opts.color_scheme == "both" { "light" } else { opts.color_scheme }
+    if primary_scheme.len() > 0 || opts.reduced_motion {
+        cdp.set_emulated_media(sid, primary_scheme, opts.reduced_motion, timeout_ms)?
+    }
 
     // Desktop view (1440x900)
     cdp.set_viewport(sid, DESKTOP_WIDTH, DESKTOP_HEIGHT, false, 1, timeout_ms)?
@@ -104,6 +185,43 @@ pub fn capture_and_check_full(
         err => fail io_error("write desktop screenshot", err),
     }
 
+    // Optional component-level crop + computed styles (`--selector`)
+    let element_path = ""
+    let element_styles: Option<ElementStyles> = .None
+    if opts.selector.len() > 0 {
+        let (ex, ey, ew, eh, escale, estyles) = inspect_element_for_capture(mut cdp, sid, opts.selector, timeout_ms)?
+        let fresh_png = cdp.capture_screenshot_png(sid, false, timeout_ms)?
+        let sx = (ex.to_f64() * escale).to_i64()
+        let sy = (ey.to_f64() * escale).to_i64()
+        let sw = (ew.to_f64() * escale).to_i64()
+        let sh = (eh.to_f64() * escale).to_i64()
+        let cropped = crop_element_png(fresh_png, sx, sy, sw, sh, 16)?
+        let ep = std.path.join(out_dir, "element.png")
+        try {
+            std.sys.Fs.write(ep, cropped)?
+        } catch {
+            err => fail io_error("write element screenshot", err),
+        }
+        element_path = ep
+        element_styles = .Some(estyles)
+    }
+
+    // Optional dark desktop screenshot when `--color-scheme both`
+    let desktop_dark_path = ""
+    if opts.color_scheme == "both" {
+        cdp.set_emulated_media(sid, "dark", opts.reduced_motion, timeout_ms)?
+        std.time.sleep(std.time.millis(200))
+        let dd_png = cdp.capture_screenshot_png(sid, full_page, timeout_ms)?
+        let ddp = std.path.join(out_dir, "desktop-dark.png")
+        try {
+            std.sys.Fs.write(ddp, dd_png)?
+        } catch {
+            err => fail io_error("write desktop dark screenshot", err),
+        }
+        desktop_dark_path = ddp
+        cdp.set_emulated_media(sid, "light", opts.reduced_motion, timeout_ms)?
+    }
+
     // Mobile view (390x844)
     cdp.set_viewport(sid, MOBILE_WIDTH, MOBILE_HEIGHT, true, 1, timeout_ms)?
     std.time.sleep(std.time.millis(250))
@@ -115,7 +233,7 @@ pub fn capture_and_check_full(
     let annotated_mobile_path = ""
     if mobile_check.offscreen.len() > 0 {
         let ann = try {
-            annotate_png_boxes(mobile_png, offscreen_to_rects(mobile_check.offscreen))?
+            annotate_png_boxes(mobile_png, offscreen_to_rects(mobile_check.offscreen, mobile_check.visual_scale))?
         } catch {
             err => {
                 let _ = describe_error(err)
@@ -136,6 +254,23 @@ pub fn capture_and_check_full(
         std.sys.Fs.write(mobile_path, mobile_png)?
     } catch {
         err => fail io_error("write mobile screenshot", err),
+    }
+
+    // Optional dark mobile screenshot + dark audit when `--color-scheme both`
+    let mobile_dark_path = ""
+    let dark_audit: Option<QualityAudit> = .None
+    if opts.color_scheme == "both" {
+        cdp.set_emulated_media(sid, "dark", opts.reduced_motion, timeout_ms)?
+        std.time.sleep(std.time.millis(200))
+        dark_audit = .Some(run_quality_audit(mut cdp, sid, timeout_ms)?)
+        let md_png = cdp.capture_screenshot_png(sid, full_page, timeout_ms)?
+        let mdp = std.path.join(out_dir, "mobile-dark.png")
+        try {
+            std.sys.Fs.write(mdp, md_png)?
+        } catch {
+            err => fail io_error("write mobile dark screenshot", err),
+        }
+        mobile_dark_path = mdp
     }
 
     let extra_viewports: Vec<ViewportCheck> = []
@@ -163,6 +298,7 @@ pub fn capture_and_check_full(
         mobile: mobile_check,
         extra_viewports,
         audit: .Some(audit),
+        dark_audit,
     }
     CaptureReport {
         url: url.clone(),
@@ -170,7 +306,11 @@ pub fn capture_and_check_full(
         desktop_bytes,
         mobile_path,
         mobile_bytes,
+        desktop_dark_path,
+        mobile_dark_path,
         annotated_mobile_path,
+        element_path,
+        element_styles,
         checks,
     }
 }

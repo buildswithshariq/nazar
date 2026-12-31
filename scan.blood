@@ -7,9 +7,12 @@ pub struct ScanOptions {
     pub delay_ms: u64 = 500,
     pub wait_ms: u64 = DEFAULT_WAIT_MS,
     pub wait_idle: bool = false,
+    pub color_scheme: str = "",
+    pub reduced_motion: bool = false,
     pub out_dir: str = ".nazar/scan",
     pub full_page: bool = false,
     pub ignore: IgnoreConfig = IgnoreConfig {},
+    pub auth: AuthConfig = AuthConfig {},
     pub chrome: ChromeOptions = ChromeOptions {},
 }
 
@@ -73,6 +76,13 @@ pub fn scan_site(start_url: str, opts: ScanOptions) -> DesignReport
     cdp.enable_page(sid, timeout_ms)?
     cdp.enable_runtime(sid, timeout_ms)?
     cdp.enable_network(sid, timeout_ms)?
+    if !auth_is_empty(opts.auth) {
+        cdp.apply_auth(sid, start_url, opts.auth, timeout_ms)?
+    }
+    let scan_scheme = if opts.color_scheme == "both" { "dark" } else { opts.color_scheme }
+    if scan_scheme.len() > 0 || opts.reduced_motion {
+        cdp.set_emulated_media(sid, scan_scheme, opts.reduced_motion, timeout_ms)?
+    }
 
     let robots = fetch_robots_rules(mut cdp, sid, origin, timeout_ms)
     let delay_ms = std.num.max(opts.delay_ms, robots.crawl_delay_ms)

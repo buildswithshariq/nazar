@@ -223,6 +223,311 @@ pub fn CdpClient.enable_network(mut c: CdpClient, session_id: str, timeout_ms: u
     let _ = c.send("Network.enable", "{}", .Some(session_id.clone()), timeout_ms)?
 }
 
+/// One extra HTTP request header passed via CDP `Network.setExtraHTTPHeaders`.
+@derive(std.Json, std.Show, std.Eq)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+/// One cookie passed via CDP `Network.setCookie` (for authenticated pages).
+@derive(std.Json, std.Show, std.Eq)
+pub struct CookieSpec {
+    pub name: str,
+    pub value: str,
+    pub domain: str = "",
+    pub path: str = "/",
+    pub url: str = "",
+}
+
+/// One `localStorage` entry injected before document scripts run.
+@derive(std.Json, std.Show, std.Eq)
+pub struct StorageEntry {
+    pub key: str,
+    pub value: str,
+}
+
+/// Authentication state (headers, cookies, localStorage) applied before navigation.
+/// Never logged in plain errors or serialized into `design.json`.
+pub struct AuthConfig {
+    pub headers: Vec<HttpHeader> = [],
+    pub cookies: Vec<CookieSpec> = [],
+    pub local_storage: Vec<StorageEntry> = [],
+}
+
+/// Duplicates `AuthConfig` without exposing or moving its caller's copy.
+pub fn clone_auth_config(a: AuthConfig) -> AuthConfig {
+    AuthConfig {
+        headers: a.headers.clone(),
+        cookies: a.cookies.clone(),
+        local_storage: a.local_storage.clone(),
+    }
+}
+
+/// Returns `true` if any header, cookie, or localStorage entry is configured.
+pub fn auth_is_empty(a: AuthConfig) -> bool {
+    a.headers.len() == 0 && a.cookies.len() == 0 && a.local_storage.len() == 0
+}
+
+/// Parses `"Key: Value"` without echoing the secret header value in errors.
+pub fn parse_header_flag(raw: str) -> HttpHeader fails { NazarError } {
+    let colon = try { raw.find(":")? } catch {
+        NotFound {} => fail NazarError.Json { message: "invalid --header format (expected 'Key: Value')" },
+    }
+    let name = raw[0..colon].trim()
+    let value = raw[(colon + 1)..raw.len()].trim()
+    if name.len() == 0 {
+        fail NazarError.Json { message: "invalid --header format: empty header name" }
+    }
+    HttpHeader { name, value }
+}
+
+/// Parses `"name=value"` without echoing the secret cookie value in errors.
+pub fn parse_cookie_flag(raw: str) -> CookieSpec fails { NazarError } {
+    let eq = try { raw.find("=")? } catch {
+        NotFound {} => fail NazarError.Json { message: "invalid --cookie format (expected 'name=value')" },
+    }
+    let name = raw[0..eq].trim()
+    let value = raw[(eq + 1)..raw.len()].trim()
+    if name.len() == 0 {
+        fail NazarError.Json { message: "invalid --cookie format: empty cookie name" }
+    }
+    CookieSpec { name, value }
+}
+
+/// Loads cookies and `localStorage` from a JSON storage-state file.
+/// Supports both `{"cookies":[...],"localStorage":[...]}` and Playwright-style `{"cookies":[...],"origins":[{"localStorage":[...]}]}`.
+pub fn load_storage_state(path: str) -> AuthConfig needs { std.sys.Fs } fails { NazarError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail NazarError.Io { message: "read storage-state: ${std.text.show(kind)} ($p)" },
+        std.Malformed { at } => fail NazarError.Json { message: "storage-state invalid utf-8 at byte $at" },
+    }
+    let raw = std.bytes.of_str(text)
+    let cur = std.json.Cursor.new(raw)
+    let cookies: Vec<CookieSpec> = []
+    let local_storage: Vec<StorageEntry> = []
+
+    let c_opt = try { cur.opt_field("cookies")? } catch { std.json.Bad { .. } => .None }
+    if c_opt is .Some(cc) {
+        let c = cc
+        loop {
+            let next = try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(el) = next else { break }
+            let name = try { el.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+            let value = try { el.str_or("value", "")? } catch { std.json.Bad { .. } => "" }
+            let domain = try { el.str_or("domain", "")? } catch { std.json.Bad { .. } => "" }
+            let cpath = try { el.str_or("path", "/")? } catch { std.json.Bad { .. } => "/" }
+            let curl = try { el.str_or("url", "")? } catch { std.json.Bad { .. } => "" }
+            if name.len() > 0 {
+                cookies.push(CookieSpec { name, value, domain, path: cpath, url: curl })
+            }
+        }
+    }
+
+    let ls_opt = try { cur.opt_field("localStorage")? } catch { std.json.Bad { .. } => .None }
+    if ls_opt is .Some(lsc) {
+        let ls = lsc
+        loop {
+            let next = try { ls.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(el) = next else { break }
+            let key = try { el.str_or("key", "")? } catch { std.json.Bad { .. } => "" }
+            let name_fallback = if key.len() > 0 {
+                key
+            } else {
+                try { el.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+            }
+            let value = try { el.str_or("value", "")? } catch { std.json.Bad { .. } => "" }
+            if name_fallback.len() > 0 {
+                local_storage.push(StorageEntry { key: name_fallback, value })
+            }
+        }
+    }
+
+    let orig_opt = try { cur.opt_field("origins")? } catch { std.json.Bad { .. } => .None }
+    if orig_opt is .Some(oc) {
+        let o = oc
+        loop {
+            let next = try { o.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(origin_obj) = next else { break }
+            let ols_opt = try { origin_obj.opt_field("localStorage")? } catch { std.json.Bad { .. } => .None }
+            if ols_opt is .Some(olsc) {
+                let ols = olsc
+                loop {
+                    let en = try { ols.next_elem()? } catch { std.json.Bad { .. } => .None }
+                    let .Some(el) = en else { break }
+                    let key = try { el.str_or("key", "")? } catch { std.json.Bad { .. } => "" }
+                    let k = if key.len() > 0 {
+                        key
+                    } else {
+                        try { el.str_or("name", "")? } catch { std.json.Bad { .. } => "" }
+                    }
+                    let value = try { el.str_or("value", "")? } catch { std.json.Bad { .. } => "" }
+                    if k.len() > 0 {
+                        local_storage.push(StorageEntry { key: k, value })
+                    }
+                }
+            }
+        }
+    }
+
+    AuthConfig { headers: [], cookies, local_storage }
+}
+
+/// Merges two `AuthConfig` structs (values in `b` are appended after `a`).
+pub fn merge_auth(a: AuthConfig, b: AuthConfig) -> AuthConfig {
+    let headers: Vec<HttpHeader> = a.headers.clone()
+    for h in b.headers {
+        headers.push(h.clone())
+    }
+    let cookies: Vec<CookieSpec> = a.cookies.clone()
+    for c in b.cookies {
+        cookies.push(c.clone())
+    }
+    let local_storage: Vec<StorageEntry> = a.local_storage.clone()
+    for ls in b.local_storage {
+        local_storage.push(ls.clone())
+    }
+    AuthConfig { headers, cookies, local_storage }
+}
+
+/// Builds a safe init script that populates `window.localStorage` before page JS runs.
+pub fn build_local_storage_script(entries: [StorageEntry]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("(() => { try {\n")
+    for e in entries {
+        out.push_str("  window.localStorage.setItem(")
+        std.json.push_str_with(mut out, e.key, std.json.PutStrOptions {})
+        out.push_str(", ")
+        std.json.push_str_with(mut out, e.value, std.json.PutStrOptions {})
+        out.push_str(");\n")
+    }
+    out.push_str("} catch (_) {} })();")
+    out.to_str() catch { std.Malformed { .. } => "" }
+}
+
+/// Sets emulated media features (`prefers-color-scheme` and `prefers-reduced-motion`).
+pub fn CdpClient.set_emulated_media(
+    mut c: CdpClient,
+    session_id: str,
+    color_scheme: str,
+    reduced_motion: bool,
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let features: Vec<str> = []
+    if color_scheme == "light" || color_scheme == "dark" {
+        features.push("{\"name\":\"prefers-color-scheme\",\"value\":${json_quote(color_scheme)}}")
+    }
+    if reduced_motion {
+        features.push("{\"name\":\"prefers-reduced-motion\",\"value\":\"reduce\"}")
+    }
+    let joined = std.text.join(features, ",")
+    let params = "{\"features\":[$joined]}"
+    let _ = c.send("Emulation.setEmulatedMedia", params, .Some(session_id.clone()), timeout_ms)?
+}
+
+/// Applies extra HTTP headers via CDP `Network.setExtraHTTPHeaders` without leaking values in errors.
+pub fn CdpClient.set_extra_headers(
+    mut c: CdpClient,
+    session_id: str,
+    headers: [HttpHeader],
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    if headers.len() == 0 {
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"headers\":{")
+    for i in 0..headers.len() {
+        if i > 0 {
+            out.push_str(",")
+        }
+        std.json.push_str_with(mut out, headers[i].name, std.json.PutStrOptions {})
+        out.push_str(":")
+        std.json.push_str_with(mut out, headers[i].value, std.json.PutStrOptions {})
+    }
+    out.push_str("}}")
+    let params = out.to_str() catch {
+        std.Malformed { .. } => fail NazarError.Json { message: "failed to encode HTTP headers" },
+    }
+    try {
+        let _ = c.send("Network.setExtraHTTPHeaders", params, .Some(session_id.clone()), timeout_ms)?
+    } catch {
+        err => {
+            let _ = describe_error(err)
+            fail NazarError.CdpError { method: "Network.setExtraHTTPHeaders", message: "failed to apply extra HTTP headers (values redacted)" }
+        },
+    }
+}
+
+/// Applies cookies via CDP `Network.setCookie` without leaking cookie values in errors.
+pub fn CdpClient.set_cookies(
+    mut c: CdpClient,
+    session_id: str,
+    target_url: str,
+    cookies: [CookieSpec],
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    for ck in cookies {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"name\":")
+        std.json.push_str_with(mut out, ck.name, std.json.PutStrOptions {})
+        out.push_str(",\"value\":")
+        std.json.push_str_with(mut out, ck.value, std.json.PutStrOptions {})
+        if ck.url.len() > 0 {
+            out.push_str(",\"url\":")
+            std.json.push_str_with(mut out, ck.url, std.json.PutStrOptions {})
+        } else if ck.domain.len() > 0 {
+            out.push_str(",\"domain\":")
+            std.json.push_str_with(mut out, ck.domain, std.json.PutStrOptions {})
+            out.push_str(",\"path\":")
+            std.json.push_str_with(mut out, if ck.path.len() > 0 { ck.path } else { "/" }, std.json.PutStrOptions {})
+        } else if target_url.starts_with("http://") || target_url.starts_with("https://") {
+            out.push_str(",\"url\":")
+            std.json.push_str_with(mut out, target_url, std.json.PutStrOptions {})
+        } else {
+            out.push_str(",\"domain\":\"localhost\",\"path\":\"/\"")
+        }
+        out.push_str("}")
+        let params = out.to_str() catch {
+            std.Malformed { .. } => fail NazarError.Json { message: "failed to encode cookie '${ck.name}'" },
+        }
+        try {
+            let _ = c.send("Network.setCookie", params, .Some(session_id.clone()), timeout_ms)?
+        } catch {
+            err => {
+                let _ = describe_error(err)
+                fail NazarError.CdpError { method: "Network.setCookie", message: "failed to set cookie '${ck.name}' (value redacted)" }
+            },
+        }
+    }
+}
+
+/// Applies headers, cookies, and `localStorage` init script before navigation.
+pub fn CdpClient.apply_auth(
+    mut c: CdpClient,
+    session_id: str,
+    target_url: str,
+    auth: AuthConfig,
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    c.set_extra_headers(session_id, auth.headers, timeout_ms)?
+    c.set_cookies(session_id, target_url, auth.cookies, timeout_ms)?
+    if auth.local_storage.len() > 0 {
+        let js = build_local_storage_script(auth.local_storage)
+        if js.len() > 0 {
+            c.add_init_script(session_id, js, timeout_ms)?
+        }
+    }
+}
+
 /// Registers a JS binding (`window.<name>(payload)`) that delivers events via `Runtime.bindingCalled`.
 pub fn CdpClient.add_binding(mut c: CdpClient, session_id: str, name: str, timeout_ms: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }

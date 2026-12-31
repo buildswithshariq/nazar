@@ -109,3 +109,40 @@ test "clamps wait_ms to safe range" {
     assert clamp_wait_ms(1500) == 1500
     assert clamp_wait_ms(99_999) == 30_000
 }
+
+test "captures both color schemes and component selector crop with computed styles" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("nazar-v3-cap-")?
+        defer {
+            let closed = try {
+                tmp.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = closed
+        }
+        let html = "data:text/html,<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><style>body{margin:0;background:white;color:black}@media (prefers-color-scheme:dark){body{background:black;color:white}}</style></head><body><button id='hero-cta' style='padding:12px 24px;font-size:16px'>Launch</button></body></html>"
+        let opts = CheckOptions {
+            wait_ms: 150,
+            color_scheme: "both",
+            reduced_motion: true,
+            selector: "#hero-cta",
+            chrome: ChromeOptions {},
+        }
+        let report = capture_and_check_full(html, tmp.path(), false, opts)?
+        assert report.desktop_dark_path.len() > 0
+        assert report.mobile_dark_path.len() > 0
+        assert std.sys.Fs.exists(report.desktop_dark_path)?
+        assert std.sys.Fs.exists(report.mobile_dark_path)?
+        assert report.checks.dark_audit is .Some(_)
+        assert report.element_path.len() > 0
+        assert std.sys.Fs.exists(report.element_path)?
+        let .Some(styles) = report.element_styles else {
+            assert false
+            return
+        }
+        assert styles.font_size == "16px"
+        assert styles.selector == "#hero-cta"
+    }
+}

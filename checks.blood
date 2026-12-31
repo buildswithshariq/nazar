@@ -43,20 +43,26 @@ pub struct ViewportCheck {
     pub scroll_width: u64,
     pub has_horizontal_overflow: bool,
     pub overflow_px: i64,
+    pub visual_scale: f64 = 1.0,
     pub offscreen: Vec<OffscreenElement>,
 }
 
-/// Accessibility, contrast, font-load, tap-target, above-the-fold, and WebGL audit metrics.
+/// Accessibility, contrast, font-load, tap-target, fold, broken-image, clipped-text, WebGL, and perf audit metrics.
 @derive(std.Json, std.Show, std.Eq)
 pub struct QualityAudit {
     pub has_viewport_meta: bool,
     pub webgl_available: bool,
     pub missing_alt_images: u64,
+    pub broken_images: u64 = 0,
     pub unlabeled_inputs: u64,
     pub empty_buttons_links: u64,
     pub heading_skips: u64,
     pub low_contrast_count: u64,
+    pub clipped_text_count: u64 = 0,
     pub small_tap_targets: u64,
+    pub cls: f64 = 0.0,
+    pub dom_content_loaded_ms: u64 = 0,
+    pub lcp_ms: u64 = 0,
     pub unloaded_fonts: Vec<str>,
     pub below_fold_ctas: Vec<str>,
 }
@@ -74,11 +80,49 @@ pub struct CheckOptions {
     pub wait_idle: bool = false,
     pub wait_for: str = "",
     pub wait_text_gone: str = "",
+    pub color_scheme: str = "",
+    pub reduced_motion: bool = false,
+    pub selector: str = "",
     pub actions: Vec<UiAction> = [],
     pub viewports: Vec<u64> = [],
     pub ignore: IgnoreConfig = IgnoreConfig {},
+    pub auth: AuthConfig = AuthConfig {},
     pub chrome: ChromeOptions = ChromeOptions {},
 }
+
+/// Validates and normalizes `--color-scheme` (`""`, `"light"`, `"dark"`, or `"both"`).
+pub fn parse_color_scheme(raw: str) -> str fails { NazarError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "" || low == "light" || low == "dark" || low == "both" {
+        return low
+    }
+    fail NazarError.Json { message: "invalid --color-scheme '$raw' (expected light, dark, or both)" }
+}
+
+/// Init script injected before navigation to track CLS and LCP reliably.
+pub const PERF_OBSERVER_JS: str = r#"(() => {
+  window.__nazarPerf = { cls: 0, lcp: 0 };
+  try {
+    if (typeof PerformanceObserver === 'function') {
+      const clsObs = new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) {
+          if (!e.hadRecentInput && typeof e.value === 'number') {
+            window.__nazarPerf.cls += e.value;
+          }
+        }
+      });
+      clsObs.observe({ type: 'layout-shift', buffered: true });
+      const lcpObs = new PerformanceObserver((list) => {
+        const entries = list.getEntries();
+        if (entries.length > 0) {
+          const last = entries[entries.length - 1];
+          window.__nazarPerf.lcp = Math.round(last.startTime || 0);
+        }
+      });
+      lcpObs.observe({ type: 'largest-contentful-paint', buffered: true });
+    }
+  } catch (_) {}
+})();"#
 
 /// Full diagnostic check report across console, network, desktop, mobile, extra viewports, and audit.
 @derive(std.Json, std.Show)
@@ -90,6 +134,7 @@ pub struct PageChecks {
     pub mobile: ViewportCheck,
     pub extra_viewports: Vec<ViewportCheck> = [],
     pub audit: Option<QualityAudit> = .None,
+    pub dark_audit: Option<QualityAudit> = .None,
 }
 
 /// Parses a comma-separated viewport width list like `"390,768,1280,1440"`.
@@ -271,19 +316,26 @@ pub fn layout_check_js(target_width: u64) -> str {
       });
     }
   }
+  const visualScale = (window.visualViewport && window.visualViewport.scale && window.visualViewport.scale > 0)
+    ? window.visualViewport.scale
+    : (window.innerWidth > vw ? vw / window.innerWidth : 1);
   return {
     inner_width: vw,
     scroll_width: sw,
     has_horizontal_overflow: overflowPx > 1,
     overflow_px: overflowPx,
+    visual_scale: visualScale,
     offscreen: offscreen,
   };
 })("#
     "$body$target_width))"
 }
 
-/// JavaScript audit for a11y basics, WCAG AA contrast, tap targets, fonts, fold CTAs, and WebGL.
-pub const QUALITY_AUDIT_JS: str = r#"JSON.stringify((() => {
+/// Builds the JavaScript audit for a11y basics, WCAG AA contrast, tap targets, fonts, fold CTAs, and WebGL
+/// scoped to `target_width` (so mobile zoom-out cannot skip mobile checks).
+pub fn quality_audit_js(target_width: u64) -> str {
+    let body = r#"JSON.stringify(((targetWidth) => {
+  const isMobileTarget = targetWidth > 0 ? targetWidth <= 500 : window.innerWidth <= 500;
   const hasViewportMeta = Boolean(document.querySelector('meta[name="viewport"]'));
   let webglAvailable = false;
   try {
@@ -292,8 +344,13 @@ pub const QUALITY_AUDIT_JS: str = r#"JSON.stringify((() => {
   } catch (_) {}
 
   let missingAlt = 0;
+  let brokenImages = 0;
   for (const img of document.querySelectorAll('img')) {
     if (!img.hasAttribute('alt')) missingAlt++;
+    const cs = getComputedStyle(img);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) === 0) continue;
+    const src = (img.getAttribute('src') || '').trim();
+    if (!src || (img.complete && img.naturalWidth === 0)) brokenImages++;
   }
 
   let unlabeledInputs = 0;
@@ -301,11 +358,11 @@ pub const QUALITY_AUDIT_JS: str = r#"JSON.stringify((() => {
     const type = (inp.getAttribute('type') || '').toLowerCase();
     if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset') continue;
     const aria = inp.getAttribute('aria-label') || inp.getAttribute('aria-labelledby');
+    const title = (inp.getAttribute('title') || '').trim();
     const id = inp.id;
     const hasFor = id ? Boolean(document.querySelector('label[for="' + CSS.escape(id) + '"]')) : false;
     const wrapped = Boolean(inp.closest('label'));
-    const placeholder = inp.getAttribute('placeholder') || '';
-    if (!aria && !hasFor && !wrapped && !placeholder) unlabeledInputs++;
+    if (!aria && !title && !hasFor && !wrapped) unlabeledInputs++;
   }
 
   let emptyControls = 0;
@@ -361,8 +418,9 @@ pub const QUALITY_AUDIT_JS: str = r#"JSON.stringify((() => {
   }
 
   let lowContrast = 0;
+  let clippedText = 0;
   let checkedText = 0;
-  for (const el of document.querySelectorAll('p, a, button, label, h1, h2, h3, span, li')) {
+  for (const el of document.querySelectorAll('p, a, button, label, h1, h2, h3, span, li, div')) {
     if (checkedText >= 150) break;
     if (el.id && el.id.startsWith('__nazar')) continue;
     const cs = getComputedStyle(el);
@@ -370,6 +428,12 @@ pub const QUALITY_AUDIT_JS: str = r#"JSON.stringify((() => {
     const ownText = Array.from(el.childNodes).filter(n => n.nodeType === 3 && n.textContent.trim().length > 0).length > 0;
     if (!ownText) continue;
     checkedText++;
+    const ovClip = cs.overflowX === 'hidden' || cs.overflowX === 'clip' || cs.overflowY === 'hidden' || cs.overflowY === 'clip';
+    if (ovClip && cs.textOverflow !== 'ellipsis') {
+      if (el.scrollWidth > el.clientWidth + 2 || el.scrollHeight > el.clientHeight + 2) {
+        clippedText++;
+      }
+    }
     const fg = parseRgba(cs.color);
     const bg = effectiveBg(el);
     const l1 = Math.max(lum(fg), lum(bg));
@@ -401,28 +465,63 @@ pub const QUALITY_AUDIT_JS: str = r#"JSON.stringify((() => {
     if (cs.display === 'none' || cs.visibility === 'hidden') continue;
     const r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) continue;
-    if (window.innerWidth <= 500 && (r.width < 44 || r.height < 44)) {
+    if (isMobileTarget && (r.width < 44 || r.height < 44)) {
       smallTapTargets++;
     }
     const label = (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 48);
-    if (window.innerWidth <= 500 && label && r.top >= foldH && belowFoldCtas.length < 8) {
+    if (isMobileTarget && label && r.top >= foldH && belowFoldCtas.length < 8) {
       belowFoldCtas.push(label);
     }
   }
+
+  let cls = 0;
+  let lcpMs = 0;
+  let dclMs = 0;
+  try {
+    if (window.__nazarPerf) {
+      cls = window.__nazarPerf.cls || 0;
+      lcpMs = Math.round(window.__nazarPerf.lcp || 0);
+    }
+    if (cls === 0 && performance && performance.getEntriesByType) {
+      for (const e of performance.getEntriesByType('layout-shift')) {
+        if (!e.hadRecentInput && typeof e.value === 'number') cls += e.value;
+      }
+    }
+    if (performance && performance.getEntriesByType) {
+      const navs = performance.getEntriesByType('navigation');
+      if (navs && navs.length > 0) {
+        dclMs = Math.round(navs[0].domContentLoadedEventEnd || 0);
+      }
+      if (lcpMs === 0) {
+        const lcps = performance.getEntriesByType('largest-contentful-paint');
+        if (lcps && lcps.length > 0) {
+          lcpMs = Math.round(lcps[lcps.length - 1].startTime || 0);
+        }
+      }
+    }
+  } catch (_) {}
+  cls = Math.round(cls * 10000) / 10000;
 
   return {
     has_viewport_meta: hasViewportMeta,
     webgl_available: webglAvailable,
     missing_alt_images: missingAlt,
+    broken_images: brokenImages,
     unlabeled_inputs: unlabeledInputs,
     empty_buttons_links: emptyControls,
     heading_skips: headingSkips,
     low_contrast_count: lowContrast,
+    clipped_text_count: clippedText,
     small_tap_targets: smallTapTargets,
+    cls: cls,
+    dom_content_loaded_ms: dclMs,
+    lcp_ms: lcpMs,
     unloaded_fonts: unloadedFonts,
     below_fold_ctas: belowFoldCtas,
   };
-})())"#
+})("#
+    "$body$target_width))"
+}
 
 /// Helper that extracts string representation from a CDP `RemoteObject` JSON cursor.
 priv fn remote_obj_text(obj: std.json.Cursor) -> str {
@@ -472,28 +571,29 @@ pub fn parse_console_and_network_events(events: [str]) -> (Vec<ConsoleIssue>, Ve
                         }
                     }
                 }
-                let src_frame = try {
-                    if params.opt_field("stackTrace")? is .Some(st) {
-                        if st.opt_field("callFrames")? is .Some(cfs) {
-                            let cf = cfs
-                            if cf.next_elem()? is .Some(first) {
-                                first.str_or("url", "")?
-                            } else {
-                                ""
+                let src_frame = ""
+                let src_line: u64 = 0
+                let st_opt = try { params.opt_field("stackTrace")? } catch { std.json.Bad { .. } => .None }
+                if st_opt is .Some(st) {
+                    let cfs_opt = try { st.opt_field("callFrames")? } catch { std.json.Bad { .. } => .None }
+                    if cfs_opt is .Some(cfs) {
+                        let cf = cfs
+                        let first_opt = try { cf.next_elem()? } catch { std.json.Bad { .. } => .None }
+                        if first_opt is .Some(first) {
+                            src_frame = try { first.str_or("url", "")? } catch { std.json.Bad { .. } => "" }
+                            let raw_line_opt = try { first.opt_u64("lineNumber")? } catch { std.json.Bad { .. } => .None }
+                            if raw_line_opt is .Some(ln) {
+                                src_line = ln + 1
                             }
-                        } else {
-                            ""
                         }
-                    } else {
-                        ""
                     }
-                } catch { std.json.Bad { .. } => "" }
+                }
                 let text = if parts.len() > 0 { std.text.join(parts, " ") } else { "console.$kind" }
                 console_errors.push(ConsoleIssue {
                     level: kind,
                     text,
                     url: src_frame.clone(),
-                    line: 0,
+                    line: src_line,
                     source_frame: src_frame,
                 })
             }
@@ -592,6 +692,8 @@ pub fn parse_viewport_check(viewport: str, json_str: str) -> ViewportCheck fails
     let overflow_px = try { cur.i64_or("overflow_px", 0)? } catch {
         err => fail NazarError.Json { message: "bad viewport overflow_px: ${err.format()}" },
     }
+    let raw_scale = try { cur.f64_or("visual_scale", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
+    let visual_scale = if raw_scale > 0.0 { raw_scale } else { 1.0 }
     let list_opt = try { cur.opt_field("offscreen")? } catch { std.json.Bad { .. } => .None }
     if list_opt is .Some(list_cur) {
         let lc = list_cur
@@ -617,6 +719,7 @@ pub fn parse_viewport_check(viewport: str, json_str: str) -> ViewportCheck fails
         scroll_width,
         has_horizontal_overflow,
         overflow_px,
+        visual_scale,
         offscreen,
     }
 }
@@ -655,11 +758,16 @@ pub fn parse_quality_audit(json_str: str) -> QualityAudit fails { NazarError } {
         has_viewport_meta: try { cur.bool_or("has_viewport_meta", true)? } catch { std.json.Bad { .. } => true },
         webgl_available: try { cur.bool_or("webgl_available", false)? } catch { std.json.Bad { .. } => false },
         missing_alt_images: try { cur.u64_or("missing_alt_images", 0)? } catch { std.json.Bad { .. } => 0 },
+        broken_images: try { cur.u64_or("broken_images", 0)? } catch { std.json.Bad { .. } => 0 },
         unlabeled_inputs: try { cur.u64_or("unlabeled_inputs", 0)? } catch { std.json.Bad { .. } => 0 },
         empty_buttons_links: try { cur.u64_or("empty_buttons_links", 0)? } catch { std.json.Bad { .. } => 0 },
         heading_skips: try { cur.u64_or("heading_skips", 0)? } catch { std.json.Bad { .. } => 0 },
         low_contrast_count: try { cur.u64_or("low_contrast_count", 0)? } catch { std.json.Bad { .. } => 0 },
+        clipped_text_count: try { cur.u64_or("clipped_text_count", 0)? } catch { std.json.Bad { .. } => 0 },
         small_tap_targets: try { cur.u64_or("small_tap_targets", 0)? } catch { std.json.Bad { .. } => 0 },
+        cls: try { cur.f64_or("cls", 0.0)? } catch { std.json.Bad { .. } => 0.0 },
+        dom_content_loaded_ms: try { cur.u64_or("dom_content_loaded_ms", 0)? } catch { std.json.Bad { .. } => 0 },
+        lcp_ms: try { cur.u64_or("lcp_ms", 0)? } catch { std.json.Bad { .. } => 0 },
         unloaded_fonts,
         below_fold_ctas,
     }
@@ -692,7 +800,7 @@ pub fn check_current_viewport(
     check_current_viewport_width(mut cdp, session_id, viewport, target_w, timeout_ms)?
 }
 
-/// Runs `QUALITY_AUDIT_JS` on the current viewport.
+/// Runs `quality_audit_js(MOBILE_WIDTH)` on the current viewport.
 pub fn run_quality_audit(
     mut cdp: CdpClient,
     session_id: str,
@@ -700,7 +808,19 @@ pub fn run_quality_audit(
 ) -> QualityAudit
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { NazarError } {
-    let raw = cdp.eval_js_str(session_id, QUALITY_AUDIT_JS, timeout_ms)?
+    run_quality_audit_width(mut cdp, session_id, MOBILE_WIDTH, timeout_ms)?
+}
+
+/// Runs `quality_audit_js(target_w)` on the current viewport.
+pub fn run_quality_audit_width(
+    mut cdp: CdpClient,
+    session_id: str,
+    target_w: u64,
+    timeout_ms: u64,
+) -> QualityAudit
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let raw = cdp.eval_js_str(session_id, quality_audit_js(target_w), timeout_ms)?
     parse_quality_audit(raw)?
 }
 
@@ -752,10 +872,13 @@ pub fn format_checks(checks: PageChecks) -> str {
         out.push_str("  ${ev.viewport} (${ev.inner_width}px): $e_ov (scrollWidth=${ev.scroll_width}, offscreen=${ev.offscreen.len()})\n")
     }
     if checks.audit is .Some(a) {
-        out.push_str("  audit: viewport_meta=${a.has_viewport_meta}, webgl=${a.webgl_available}, alt_missing=${a.missing_alt_images}, unlabeled_inputs=${a.unlabeled_inputs}, empty_controls=${a.empty_buttons_links}, heading_skips=${a.heading_skips}, low_contrast=${a.low_contrast_count}, small_taps=${a.small_tap_targets}\n")
+        out.push_str("  audit: viewport_meta=${a.has_viewport_meta}, webgl=${a.webgl_available}, alt_missing=${a.missing_alt_images}, broken_imgs=${a.broken_images}, unlabeled_inputs=${a.unlabeled_inputs}, empty_controls=${a.empty_buttons_links}, heading_skips=${a.heading_skips}, low_contrast=${a.low_contrast_count}, clipped_text=${a.clipped_text_count}, small_taps=${a.small_tap_targets}, cls=${a.cls}, dcl_ms=${a.dom_content_loaded_ms}, lcp_ms=${a.lcp_ms}\n")
         if a.below_fold_ctas.len() > 0 {
             out.push_str("  below-fold CTAs (mobile): ${std.text.join(a.below_fold_ctas, ", ")}\n")
         }
+    }
+    if checks.dark_audit is .Some(da) {
+        out.push_str("  dark audit: low_contrast=${da.low_contrast_count}, broken_imgs=${da.broken_images}, clipped_text=${da.clipped_text_count}, small_taps=${da.small_tap_targets}\n")
     }
     out.to_str() catch { std.Malformed { .. } => "checks formatting error\n" }
 }
@@ -802,6 +925,14 @@ pub fn check_url_full(url: str, opts: CheckOptions) -> PageChecks
     cdp.enable_page(sid, timeout_ms)?
     cdp.enable_runtime(sid, timeout_ms)?
     cdp.enable_network(sid, timeout_ms)?
+    cdp.add_init_script(sid, PERF_OBSERVER_JS, timeout_ms)?
+    if !auth_is_empty(opts.auth) {
+        cdp.apply_auth(sid, url, opts.auth, timeout_ms)?
+    }
+    let primary_scheme = if opts.color_scheme == "both" { "light" } else { opts.color_scheme }
+    if primary_scheme.len() > 0 || opts.reduced_motion {
+        cdp.set_emulated_media(sid, primary_scheme, opts.reduced_motion, timeout_ms)?
+    }
 
     cdp.set_viewport(sid, DESKTOP_WIDTH, DESKTOP_HEIGHT, false, 1, timeout_ms)?
     cdp.navigate(sid, url, timeout_ms)?
@@ -813,6 +944,14 @@ pub fn check_url_full(url: str, opts: CheckOptions) -> PageChecks
     std.time.sleep(std.time.millis(250))
     let mobile = check_current_viewport(mut cdp, sid, "mobile", timeout_ms)?
     let audit = run_quality_audit(mut cdp, sid, timeout_ms)?
+
+    let dark_audit: Option<QualityAudit> = if opts.color_scheme == "both" {
+        cdp.set_emulated_media(sid, "dark", opts.reduced_motion, timeout_ms)?
+        std.time.sleep(std.time.millis(200))
+        .Some(run_quality_audit(mut cdp, sid, timeout_ms)?)
+    } else {
+        .None
+    }
 
     let extra_viewports: Vec<ViewportCheck> = []
     for w in opts.viewports {
@@ -839,6 +978,7 @@ pub fn check_url_full(url: str, opts: CheckOptions) -> PageChecks
         mobile,
         extra_viewports,
         audit: .Some(audit),
+        dark_audit,
     }
 }
 

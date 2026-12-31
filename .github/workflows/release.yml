@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            blood_host: linux-x86_64
+            apt_deps: clang lld
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            blood_host: linux-arm64
+            apt_deps: clang lld
+          - os: macos-15
+            target: macos-arm64
+            blood_host: macos-arm64
+            apt_deps: ""
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system compiler (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.apt_deps }} curl tar gzip
+
+      - name: Install Blood 0.0.27 (verified SHA-256)
+        env:
+          BLOOD_VER: "0.0.27"
+          BLOOD_HOST: ${{ matrix.blood_host }}
+        run: |
+          set -eu
+          dir="$RUNNER_TEMP/blood"
+          tmp="$(mktemp -d)"
+          archive="blood-${BLOOD_VER}-${BLOOD_HOST}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VER}"
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  ${archive}$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null; then sha256sum -c archive.sha256
+            else shasum -a 256 -c archive.sha256; fi
+          )
+          mkdir -p "$dir"
+          tar -xzf "$tmp/$archive" -C "$dir"
+          rm -rf "$tmp"
+          echo "$dir" >> "$GITHUB_PATH"
+          "$dir/blood" --version
+
+      - name: Check, test, and build nazar
+        env:
+          BLOOD_CPU: ${{ matrix.target == 'linux-arm64' && 'generic' || '' }}
+        run: |
+          blood check
+          blood test
+          blood build -o nazar
+
+      - name: Package release archive
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          mkdir -p dist
+          pkg="nazar-${TAG}-${TARGET}.tar.gz"
+          tar -czf "dist/${pkg}" nazar README.md
+          (
+            cd dist
+            if command -v sha256sum >/dev/null; then sha256sum "${pkg}" > "${pkg}.sha256"
+            else shasum -a 256 "${pkg}" > "${pkg}.sha256"; fi
+          )
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Build combined SHA256SUMS.txt
+        run: |
+          set -eu
+          cd dist
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          rm -f *.sha256
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

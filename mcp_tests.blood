@@ -40,6 +40,12 @@ test "MCP session handles initialize and tools/list JSON-RPC messages" {
     assert list_reply.contains("nazar_live_feedback")
     assert list_reply.contains("nazar_live_reload")
     assert list_reply.contains("nazar_live_decide")
+    assert list_reply.contains("color_scheme")
+    assert list_reply.contains("reduced_motion")
+    assert list_reply.contains("selector")
+    assert list_reply.contains("storage_state")
+    assert list_reply.contains("headers")
+    assert list_reply.contains("cookies")
 }
 
 test "MCP tool dispatch reads feedback, decides, and surfaces errors cleanly" {

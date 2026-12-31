@@ -85,13 +85,23 @@ Take desktop (`1440×900`) and mobile (`390×844`) screenshots plus full console
 # Basic capture with JSON output for agents
 nazar capture https://example.com -o .nazar/capture --json
 
-# SPA with smart settling, extra breakpoints, and interactive clicks before capture
+# SPA with smart settling, dark/light mode, reduced motion, component crop, extra breakpoints, and actions
 nazar capture http://localhost:3000 \
   --wait-idle \
   --wait-text-gone "Loading..." \
+  --color-scheme both \
+  --reduced-motion \
+  --selector "#hero-cta" \
   --viewports 390,768,1280,1440 \
   --actions '[{"kind":"click","selector":"#menuBtn"}]' \
   --fail-on-issues \
+  --json
+
+# Inspect an authenticated dashboard without replaying login steps
+nazar capture http://localhost:3000/dashboard \
+  --header "Authorization: Bearer $TOKEN" \
+  --cookie "session=$SID" \
+  --storage-state ./auth-state.json \
   --json
 
 # Checks only (no screenshots saved)
@@ -115,11 +125,16 @@ If any visible element sticks off-screen on mobile, `nazar capture` also writes 
     "has_viewport_meta": true,
     "webgl_available": false,
     "missing_alt_images": 0,
+    "broken_images": 0,
     "unlabeled_inputs": 0,
     "empty_buttons_links": 0,
     "heading_skips": 0,
     "low_contrast_count": 1,
+    "clipped_text_count": 0,
     "small_tap_targets": 2,
+    "cls": 0.0,
+    "dom_content_loaded_ms": 142,
+    "lcp_ms": 380,
     "unloaded_fonts": [],
     "below_fold_ctas": ["Sign in here"]
   }
@@ -211,7 +226,9 @@ Restart `agy` to load all **8** MCP tools:
 | `nazar_live_reload` | Re-capture after-screenshots, visual diff PNGs, and updated issue counts for pending feedback |
 | `nazar_live_decide` | Mark a feedback item `approved` or `rejected` |
 
-Other flags available on `capture`, `check`, and `scan`: `--enable-webgl` (SwiftShader software WebGL for 3D/Three.js sites), `--full-page`, `--visible`, `--chrome PATH`, `--ignore-401`, `--ignore-domain HOST`.
+Other flags available on `capture`, `check`, and `scan`: `--color-scheme light|dark|both`, `--reduced-motion`, `--header "Key: Value"`, `--cookie "name=value"`, `--storage-state FILE`, `--selector CSS` (`capture` / `nazar_capture`), `--enable-webgl` (SwiftShader software WebGL for 3D/Three.js sites), `--full-page`, `--visible`, `--chrome PATH`, `--ignore-401`, `--ignore-domain HOST`.
+
+Pre-built release archives (`linux-x86_64`, `linux-arm64`, `macos-arm64` + `SHA256SUMS.txt`) are built automatically on version tags (`v*`) via [`.github/workflows/release.yml`](.github/workflows/release.yml).
 
 ---
 

@@ -61,6 +61,106 @@ test "detects console error, exception, mobile overflow, and offscreen element i
     }
 }
 
+test "parses console.error lineNumber from stackTrace.callFrames[0] (1-indexed)" {
+    let events: Vec<str> = [
+        "{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"error\",\"args\":[{\"type\":\"string\",\"value\":\"oops\"}],\"stackTrace\":{\"callFrames\":[{\"url\":\"http://localhost/ui.js\",\"lineNumber\":41}]}}}",
+    ]
+    let (console_errors, _) = parse_console_and_network_events(events)
+    assert console_errors.len() == 1
+    assert console_errors[0].line == 42
+    assert console_errors[0].source_frame == "http://localhost/ui.js"
+}
+
+test "parses visual_scale and flags placeholder-only inputs + overflowing mobile tap targets" {
+    let raw = "{\"inner_width\":390,\"scroll_width\":780,\"has_horizontal_overflow\":true,\"overflow_px\":390,\"visual_scale\":0.5,\"offscreen\":[{\"selector\":\"#wide\",\"tag\":\"div\",\"left\":100,\"right\":780,\"top\":20,\"height\":40,\"width\":680,\"overflow_left\":0,\"overflow_right\":390}]}"
+    let vc = parse_viewport_check("mobile", raw)?
+    assert vc.visual_scale == 0.5
+    let scaled = offscreen_to_rects(vc.offscreen, vc.visual_scale)
+    assert scaled.len() == 1
+    assert scaled[0].x == 50
+    assert scaled[0].y == 10
+    assert scaled[0].w == 340
+    assert scaled[0].h == 20
+
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let html = "data:text/html,<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='margin:0'><div style='width:700px;height:20px'>wide</div><input placeholder='Email only'><input title='Titled field'><button style='width:24px;height:24px'>x</button><a href='x' style='display:inline-block;margin-top:950px;width:44px;height:44px'>Below Fold CTA</a></body></html>"
+        let checks = check_url(html, ChromeOptions {})?
+        assert checks.mobile.has_horizontal_overflow
+        assert checks.mobile.visual_scale < 1.0
+        let .Some(audit) = checks.audit else {
+            assert false
+            return
+        }
+        // placeholder-only input is flagged; title-attributed input is NOT flagged.
+        assert audit.unlabeled_inputs == 1
+        // mobile checks still run even when horizontal overflow widens window.innerWidth past 500px!
+        assert audit.small_tap_targets >= 1
+        assert audit.below_fold_ctas.len() >= 1
+    }
+}
+
+test "detects broken images, clipped text, and exposes CLS/DCL/LCP perf fields" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let html = "data:text/html,<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='margin:0'><img alt='missing'><img src='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==' alt='ok'><div style='width:40px;height:20px;overflow:hidden;white-space:nowrap'>this text is way too long to fit cleanly</div><div style='width:40px;height:20px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'>ellipsis text should be ignored</div></body></html>"
+        let checks = check_url(html, ChromeOptions {})?
+        let .Some(audit) = checks.audit else {
+            assert false
+            return
+        }
+        assert audit.broken_images >= 1
+        assert audit.clipped_text_count >= 1
+        assert audit.cls >= 0.0
+    }
+}
+
+test "parses auth headers, cookies, storage state, and color scheme without leaking values" {
+    let hdr = parse_header_flag("Authorization: Bearer super-secret-token")?
+    assert hdr.name == "Authorization"
+    assert hdr.value == "Bearer super-secret-token"
+
+    let bad_hdr = try {
+        let _ = parse_header_flag("missing-colon-secret")?
+        false
+    } catch {
+        NazarError.Json { message } => !message.contains("missing-colon-secret"),
+        err => fail err,
+    }
+    assert bad_hdr
+
+    let ck = parse_cookie_flag("session=abc123secret")?
+    assert ck.name == "session"
+    assert ck.value == "abc123secret"
+
+    let script = build_local_storage_script([StorageEntry { key: "theme", value: "dark" }])
+    assert script.contains("localStorage.setItem(\"theme\", \"dark\")")
+
+    assert parse_color_scheme("dark")? == "dark"
+    assert parse_color_scheme("BOTH")? == "both"
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nazar-auth-")?
+        defer {
+            let closed = try {
+                tmp.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = closed
+        }
+        let state_path = std.path.join(tmp.path(), "state.json")
+        std.sys.write_text(
+            state_path,
+            "{\"cookies\":[{\"name\":\"sid\",\"value\":\"xyz\",\"domain\":\"localhost\"}],\"origins\":[{\"origin\":\"http://localhost:3000\",\"localStorage\":[{\"name\":\"jwt\",\"value\":\"tok\"}]}]}",
+        )?
+        let loaded = load_storage_state(state_path)?
+        assert loaded.cookies.len() == 1
+        assert loaded.cookies[0].name == "sid"
+        assert loaded.local_storage.len() == 1
+        assert loaded.local_storage[0].key == "jwt"
+    }
+}
+
 test "clean responsive page reports zero issues" {
     provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
         let html = "data:text/html,<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='margin:0'><div style='max-width:100%;padding:16px'>clean</div></body></html>"

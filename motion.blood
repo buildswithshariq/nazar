@@ -1,0 +1,571 @@
+/// Scroll-reveal, parallax, and custom-cursor motion audit via real CDP `mouseMoved`/`mouseWheel`
+/// events, pure-Blood stitched `filmstrip.png`, frame diffs, animation counts, and rAF gap metrics.
+namespace nazar
+
+/// Snapshot of an optionally tracked element (`--track CSS`) at a single motion keyframe.
+@derive(std.Json, std.Show, std.Eq)
+pub struct TrackedSnapshot {
+    pub selector: str,
+    pub found: bool,
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub width: f64 = 0.0,
+    pub height: f64 = 0.0,
+    pub opacity: f64 = 1.0,
+    pub transform: str = "none",
+}
+
+/// Metadata for a single captured keyframe inside a motion filmstrip run.
+@derive(std.Json, std.Show)
+pub struct MotionFrame {
+    pub index: u64,
+    pub label: str,
+    pub path: str,
+    pub scroll_y: i64,
+    pub mouse_x: i64,
+    pub mouse_y: i64,
+    pub diff_from_prev_pct: f64,
+    pub active_animations: u64,
+    pub tracked: Option<TrackedSnapshot> = .None,
+}
+
+/// Full report written to `motion.json` and returned by `nazar motion` / `nazar_motion`.
+@derive(std.Json, std.Show)
+pub struct MotionReport {
+    pub url: str,
+    pub mode: str,
+    pub viewport: str,
+    pub out_dir: str,
+    pub filmstrip_path: str,
+    pub motion_json_path: str,
+    pub scroll_height: u64,
+    pub frames_captured: u64,
+    pub max_frame_diff_pct: f64,
+    pub total_scroll_diff_pct: f64,
+    pub active_animations_peak: u64,
+    pub tracked_selector: str = "",
+    pub tracked_moved_px: f64 = 0.0,
+    pub tracked_opacity_changed: bool = false,
+    pub tracked_transform_changed: bool = false,
+    pub stuck_hidden_count: u64 = 0,
+    pub stuck_hidden_selectors: Vec<str> = [],
+    pub max_frame_gap_ms: f64 = 0.0,
+    pub estimated_fps: f64 = 0.0,
+    pub frames: Vec<MotionFrame>,
+    pub console_errors: Vec<ConsoleIssue>,
+    pub failed_requests: Vec<NetworkIssue>,
+    pub warnings: Vec<str>,
+}
+
+/// Configuration for `capture_motion`.
+pub struct MotionOptions {
+    pub mode: str = "scroll",
+    pub frames: u64 = 5,
+    pub step_delay_ms: u64 = 220,
+    pub wait_ms: u64 = DEFAULT_WAIT_MS,
+    pub wait_idle: bool = false,
+    pub wait_for: str = "",
+    pub wait_text_gone: str = "",
+    pub color_scheme: str = "",
+    pub reduced_motion: bool = false,
+    pub track_selector: str = "",
+    pub from_x: i64 = 180,
+    pub from_y: i64 = 220,
+    pub to_x: i64 = 1120,
+    pub to_y: i64 = 620,
+    pub mobile: bool = false,
+    pub out_dir: str = ".nazar/motion",
+    pub ignore: IgnoreConfig = IgnoreConfig {},
+    pub auth: AuthConfig = AuthConfig {},
+    pub chrome: ChromeOptions = ChromeOptions {},
+}
+
+/// Validates and normalizes `--mode` (`scroll`, `mouse`, or `both`).
+pub fn parse_motion_mode(raw: str) -> str fails { NazarError } {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "" || low == "scroll" {
+        return "scroll"
+    }
+    if low == "mouse" || low == "both" {
+        return low
+    }
+    fail NazarError.Json { message: "invalid motion --mode '$raw' (expected scroll, mouse, or both)" }
+}
+
+/// Simple Newton-Raphson square root helper for Euclidean cursor/element tracking distance.
+priv fn approx_sqrt(v: f64) -> f64 {
+    if v <= 0.0 {
+        return 0.0
+    }
+    let x = v
+    for _ in 0..16 {
+        x = 0.5 * (x + v / x)
+    }
+    x
+}
+
+/// Rounds a float to 2 decimal places for readable JSON reports.
+priv fn round2(v: f64) -> f64 {
+    let scaled = (v * 100.0).to_i64()
+    scaled.to_f64() / 100.0
+}
+
+/// Samples scroll height, scrollY, active animations, optional tracked selector, and stuck-hidden reveal elements.
+priv fn sample_motion_state(
+    mut cdp: CdpClient,
+    session_id: str,
+    track_selector: str,
+    timeout_ms: u64,
+) -> (u64, i64, u64, Option<TrackedSnapshot>, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let sel_q = json_quote(track_selector)
+    let js = "JSON.stringify((() => { const docH = Math.max(document.documentElement.scrollHeight || 0, document.body ? document.body.scrollHeight : 0, window.innerHeight || 0); const sy = Math.round(window.scrollY || 0); const vh = window.innerHeight || 0; let anims = 0; try { anims = document.getAnimations ? document.getAnimations({ subtree: true }).length : 0; } catch (_) {} let tracked = null; const tsel = $sel_q; if (tsel.length > 0) { const el = document.querySelector(tsel); if (!el) { tracked = { selector: tsel, found: false }; } else { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); tracked = { selector: tsel, found: true, x: Math.round(r.left * 10) / 10, y: Math.round(r.top * 10) / 10, width: Math.round(r.width * 10) / 10, height: Math.round(r.height * 10) / 10, opacity: Math.round((parseFloat(cs.opacity) || 0) * 1000) / 1000, transform: cs.transform || 'none' }; } } function selFor(el) { if (el.id) return '#' + CSS.escape(el.id); const tag = el.tagName.toLowerCase(); const cls = (typeof el.className === 'string' && el.className.trim()) ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).map(c => CSS.escape(c)).join('.') : ''; return tag + cls; } const stuck = []; for (const el of document.querySelectorAll('.reveal, [data-reveal], [data-aos], section, article')) { if (stuck.length >= 12) break; if (el.id && el.id.startsWith('__nazar')) continue; const cs = getComputedStyle(el); if (cs.display === 'none' || cs.visibility === 'hidden') continue; const op = parseFloat(cs.opacity); if (Number.isNaN(op) || op > 0.05) continue; const r = el.getBoundingClientRect(); if (r.width < 20 || r.height < 20) continue; if (r.bottom > 16 && r.top < vh - 16) { const s = selFor(el); if (!stuck.includes(s)) stuck.push(s); } } return { scroll_height: Math.round(docH), scroll_y: sy, active_animations: anims, tracked: tracked, stuck_hidden: stuck }; })())"
+    let raw = cdp.eval_js_str(session_id, js, timeout_ms)?
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let scroll_h = try { cur.u64_or("scroll_height", 0)? } catch { std.json.Bad { .. } => 0 }
+    let scroll_y = try { cur.i64_or("scroll_y", 0)? } catch { std.json.Bad { .. } => 0 }
+    let anims = try { cur.u64_or("active_animations", 0)? } catch { std.json.Bad { .. } => 0 }
+    let tracked: Option<TrackedSnapshot> = .None
+    let t_opt = try { cur.opt_field("tracked")? } catch { std.json.Bad { .. } => .None }
+    if t_opt is .Some(tc) {
+        let is_found = try { tc.bool_or("found", false)? } catch { std.json.Bad { .. } => false }
+        tracked = .Some(TrackedSnapshot {
+            selector: try { tc.str_or("selector", track_selector)? } catch { std.json.Bad { .. } => track_selector.clone() },
+            found: is_found,
+            x: try { tc.f64_or("x", 0.0)? } catch { std.json.Bad { .. } => 0.0 },
+            y: try { tc.f64_or("y", 0.0)? } catch { std.json.Bad { .. } => 0.0 },
+            width: try { tc.f64_or("width", 0.0)? } catch { std.json.Bad { .. } => 0.0 },
+            height: try { tc.f64_or("height", 0.0)? } catch { std.json.Bad { .. } => 0.0 },
+            opacity: try { tc.f64_or("opacity", 1.0)? } catch { std.json.Bad { .. } => 1.0 },
+            transform: try { tc.str_or("transform", "none")? } catch { std.json.Bad { .. } => "none" },
+        })
+    }
+    let stuck: Vec<str> = []
+    let s_opt = try { cur.opt_field("stuck_hidden")? } catch { std.json.Bad { .. } => .None }
+    if s_opt is .Some(sc) {
+        let c = sc
+        loop {
+            let next = try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(el) = next else { break }
+            let s = try { el.as_str()? } catch { std.json.Bad { .. } => "" }
+            if s.len() > 0 {
+                stuck.push(s)
+            }
+        }
+    }
+    (scroll_h, scroll_y, anims, tracked, stuck)
+}
+
+/// Starts a lightweight `requestAnimationFrame` gap monitor to estimate FPS and worst frame gap.
+priv fn start_raf_monitor(mut cdp: CdpClient, session_id: str, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let js = "(() => { const s = { running: true, last: 0, maxGap: 0, count: 0, start: performance.now() }; window.__nazarRaf = s; function tick(t) { if (!s.running) return; if (s.last > 0) { const g = t - s.last; if (g > s.maxGap) s.maxGap = g; } s.last = t; s.count++; requestAnimationFrame(tick); } requestAnimationFrame(tick); return 'ok'; })()"
+    let _ = try { cdp.eval_js_str(session_id, js, timeout_ms)? } catch { _ => "" }
+}
+
+/// Stops the rAF monitor and returns `(max_frame_gap_ms, estimated_fps)`.
+priv fn stop_raf_monitor(mut cdp: CdpClient, session_id: str, timeout_ms: u64) -> (f64, f64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let js = "JSON.stringify((() => { const s = window.__nazarRaf; if (!s) return { max_gap: 0, fps: 0 }; s.running = false; const elapsed = Math.max(1, performance.now() - s.start); const fps = s.count > 1 ? ((s.count - 1) * 1000) / elapsed : 0; return { max_gap: Math.round(s.maxGap * 10) / 10, fps: Math.round(fps * 10) / 10 }; })())"
+    let raw = try { cdp.eval_js_str(session_id, js, timeout_ms)? } catch { _ => return (0.0, 0.0) }
+    let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+    let max_gap = try { cur.f64_or("max_gap", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    let fps = try { cur.f64_or("fps", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    (max_gap, fps)
+}
+
+/// Scrolls to `target_y` using stepped real CDP `mouseWheel` events, falling back to instant
+/// `window.scrollTo` if the page did not reach `target_y` (e.g. non-wheel or clamped containers).
+priv fn scroll_step_real(
+    mut cdp: CdpClient,
+    session_id: str,
+    cur_y: i64,
+    target_y: i64,
+    vw: u64,
+    vh: u64,
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let delta = target_y - cur_y
+    if delta == 0 {
+        return
+    }
+    let steps: i64 = 3
+    let chunk = delta.to_f64() / steps.to_f64()
+    let wx = (vw / 2).to_f64()
+    let wy = (vh / 2).to_f64()
+    for _ in 0..3 {
+        cdp.mouse_wheel(session_id, wx, wy, 0.0, chunk, timeout_ms)?
+        std.time.sleep(std.time.millis(40))
+    }
+    let after_raw = cdp.eval_js_str(session_id, "String(Math.round(window.scrollY || 0))", timeout_ms)?
+    let actual_y = try { std.num.parse_i64(after_raw.trim())? } catch { _ => target_y }
+    let diff = if actual_y >= target_y { actual_y - target_y } else { target_y - actual_y }
+    if diff > 24 {
+        let _ = cdp.eval_js_str(
+            session_id,
+            "JSON.stringify((() => { try { window.scrollTo({ top: $target_y, left: 0, behavior: 'instant' }); } catch (_) { window.scrollTo(0, $target_y); } return true; })())",
+            timeout_ms,
+        )?
+    }
+}
+
+/// Moves the real CDP cursor smoothly from `(fx, fy)` to `(tx, ty)` in 4 interpolated steps.
+priv fn mouse_move_smooth(
+    mut cdp: CdpClient,
+    session_id: str,
+    fx: i64,
+    fy: i64,
+    tx: i64,
+    ty: i64,
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    for k in 1..=4 {
+        let t = k.to_f64() / 4.0
+        let mx = fx.to_f64() + (tx - fx).to_f64() * t
+        let my = fy.to_f64() + (ty - fy).to_f64() * t
+        cdp.mouse_move(session_id, mx, my, timeout_ms)?
+        std.time.sleep(std.time.millis(25))
+    }
+}
+
+/// Captures scroll-reveal and/or cursor-tracking keyframes, stitches `filmstrip.png`, and writes `motion.json`.
+pub fn capture_motion(url: str, opts: MotionOptions) -> MotionReport
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls }
+    fails { NazarError } {
+    validate_capture_url(url)?
+    let mode = parse_motion_mode(opts.mode)?
+    let frame_count: u64 = if opts.frames < 2 { 2 } else if opts.frames > 12 { 12 } else { opts.frames }
+    let step_delay: u64 = if opts.step_delay_ms < 30 { 30 } else if opts.step_delay_ms > 5_000 { 5_000 } else { opts.step_delay_ms }
+    let out_dir = if opts.out_dir.len() > 0 { opts.out_dir.clone() } else { ".nazar/motion" }
+    try {
+        std.sys.Fs.make_dir_all(out_dir)?
+    } catch {
+        err => fail io_error("create motion output directory", err),
+    }
+
+    let vw = if opts.mobile { MOBILE_WIDTH } else { DESKTOP_WIDTH }
+    let vh = if opts.mobile { MOBILE_HEIGHT } else { DESKTOP_HEIGHT }
+    let vp_name = if opts.mobile { "mobile" } else { "desktop" }
+    let timeout_ms = opts.chrome.timeout_ms
+
+    let session = launch_chrome(opts.chrome)?
+    defer session.close()
+    let cdp = CdpClient.connect(session.ws_url, timeout_ms)?
+    defer cdp.close()
+    let target_id = cdp.create_target("about:blank", timeout_ms)?
+    let sid = cdp.attach_to_target(target_id, timeout_ms)?
+    cdp.enable_page(sid, timeout_ms)?
+    cdp.enable_runtime(sid, timeout_ms)?
+    cdp.enable_network(sid, timeout_ms)?
+    cdp.add_init_script(sid, PERF_OBSERVER_JS, timeout_ms)?
+    if !auth_is_empty(opts.auth) {
+        cdp.apply_auth(sid, url, opts.auth, timeout_ms)?
+    }
+    if opts.color_scheme.len() > 0 || opts.reduced_motion {
+        let cs = if opts.color_scheme == "both" { "light" } else { opts.color_scheme }
+        cdp.set_emulated_media(sid, cs, opts.reduced_motion, timeout_ms)?
+    }
+    cdp.set_viewport(sid, vw, vh, opts.mobile, 1, timeout_ms)?
+    cdp.navigate(sid, url, timeout_ms)?
+    cdp.wait_for_load(sid, timeout_ms)?
+    let settle_opts = CheckOptions {
+        wait_ms: opts.wait_ms,
+        wait_idle: opts.wait_idle,
+        wait_for: opts.wait_for.clone(),
+        wait_text_gone: opts.wait_text_gone.clone(),
+        ignore: IgnoreConfig { ignore_401: opts.ignore.ignore_401, ignore_domains: opts.ignore.ignore_domains.clone() },
+        auth: clone_auth_config(opts.auth),
+        chrome: clone_chrome_options(opts.chrome),
+    }
+    settle_and_act(mut cdp, sid, settle_opts, timeout_ms)?
+
+    let (init_h, init_y, _, _, _) = sample_motion_state(mut cdp, sid, opts.track_selector, timeout_ms)?
+    let max_scroll: i64 = if init_h > vh { (init_h - vh).to_i64() } else { 0 }
+
+    let scroll_steps: u64 = if mode == "scroll" {
+        frame_count
+    } else if mode == "both" {
+        let half = frame_count / 2
+        if half < 2 { 2 } else { half }
+    } else {
+        0
+    }
+    let mouse_steps: u64 = if mode == "mouse" {
+        frame_count
+    } else if mode == "both" {
+        let rem = if frame_count > scroll_steps { frame_count - scroll_steps } else { 2 }
+        if rem < 2 { 2 } else { rem }
+    } else {
+        0
+    }
+
+    let raw_frames: Vec<Vec<u8>> = []
+    let frame_metas: Vec<MotionFrame> = []
+    let stuck_all: Vec<str> = []
+    let warnings: Vec<str> = []
+    let active_peak: u64 = 0
+    let max_diff: f64 = 0.0
+    let cur_scroll_y = init_y
+    let cur_mx = opts.from_x
+    let cur_my = opts.from_y
+
+    let have_base_track = false
+    let base_tx: f64 = 0.0
+    let base_ty: f64 = 0.0
+    let base_op: f64 = 1.0
+    let base_tf = "none"
+    let max_moved_px: f64 = 0.0
+    let op_changed = false
+    let tf_changed = false
+    let ever_found_track = false
+
+    let from_x = if opts.mobile && opts.from_x >= vw.to_i64() { 40 } else { opts.from_x }
+    let from_y = if opts.mobile && opts.from_y >= vh.to_i64() { 140 } else { opts.from_y }
+    let to_x = if opts.mobile && opts.to_x >= vw.to_i64() { (vw - 40).to_i64() } else { opts.to_x }
+    let to_y = if opts.mobile && opts.to_y >= vh.to_i64() { (vh - 140).to_i64() } else { opts.to_y }
+
+    start_raf_monitor(mut cdp, sid, timeout_ms)
+
+    let idx: u64 = 0
+    // Phase A: scroll keyframes
+    for s in 0..scroll_steps {
+        let frac = if scroll_steps > 1 { s.to_f64() / (scroll_steps - 1).to_f64() } else { 0.0 }
+        let target_y = (max_scroll.to_f64() * frac).to_i64()
+        if s > 0 {
+            scroll_step_real(mut cdp, sid, cur_scroll_y, target_y, vw, vh, timeout_ms)?
+        } else if cur_scroll_y != 0 {
+            scroll_step_real(mut cdp, sid, cur_scroll_y, 0, vw, vh, timeout_ms)?
+        }
+        std.time.sleep(std.time.millis(step_delay.to_i64()))
+        let (_, sy, anims, tracked, stuck) = sample_motion_state(mut cdp, sid, opts.track_selector, timeout_ms)?
+        cur_scroll_y = sy
+        if anims > active_peak { active_peak = anims }
+        for sk in stuck {
+            if !stuck_all.contains(sk) && stuck_all.len() < 16 {
+                stuck_all.push(sk.clone())
+            }
+        }
+        let tr_opt = tracked
+        if tr_opt is .Some(tr) && tr.found {
+            ever_found_track = true
+            if !have_base_track {
+                have_base_track = true
+                base_tx = tr.x
+                base_ty = tr.y
+                base_op = tr.opacity
+                base_tf = tr.transform.clone()
+            } else {
+                let dx = tr.x - base_tx
+                let dy = tr.y - base_ty
+                let dist = approx_sqrt(dx * dx + dy * dy)
+                if dist > max_moved_px { max_moved_px = dist }
+                let op_d = if tr.opacity >= base_op { tr.opacity - base_op } else { base_op - tr.opacity }
+                if op_d > 0.02 { op_changed = true }
+                if tr.transform != base_tf { tf_changed = true }
+            }
+        }
+        let png = cdp.capture_screenshot_png(sid, false, timeout_ms)?
+        let diff_pct = if raw_frames.len() > 0 {
+            round2(diff_png_bytes_pct(raw_frames[raw_frames.len() - 1], png, 2)?)
+        } else {
+            0.0
+        }
+        if diff_pct > max_diff { max_diff = diff_pct }
+        idx += 1
+        let num_str = if idx < 10 { "0$idx" } else { "$idx" }
+        let fp = std.path.join(out_dir, "frame-$num_str.png")
+        try {
+            std.sys.Fs.write(fp, png)?
+        } catch {
+            err => fail io_error("write motion frame", err),
+        }
+        let pct_label = (frac * 100.0).to_u64()
+        raw_frames.push(png)
+        frame_metas.push(MotionFrame {
+            index: idx,
+            label: "scroll-${pct_label}%",
+            path: fp,
+            scroll_y: sy,
+            mouse_x: cur_mx,
+            mouse_y: cur_my,
+            diff_from_prev_pct: diff_pct,
+            active_animations: anims,
+            tracked,
+        })
+    }
+
+    // Return to top before running cursor-tracking sweep in `both` mode.
+    if mode == "both" && cur_scroll_y != 0 {
+        let _ = cdp.eval_js_str(sid, "JSON.stringify((() => { try { window.scrollTo({ top: 0, left: 0, behavior: 'instant' }); } catch (_) { window.scrollTo(0, 0); } return true; })())", timeout_ms)?
+        cur_scroll_y = 0
+        std.time.sleep(std.time.millis(120))
+    }
+
+    // Phase B: real CDP mouse-move keyframes
+    for m in 0..mouse_steps {
+        let frac = if mouse_steps > 1 { m.to_f64() / (mouse_steps - 1).to_f64() } else { 0.0 }
+        let tx = from_x + ((to_x - from_x).to_f64() * frac).to_i64()
+        let ty = from_y + ((to_y - from_y).to_f64() * frac).to_i64()
+        if m == 0 {
+            cdp.mouse_move(sid, tx.to_f64(), ty.to_f64(), timeout_ms)?
+        } else {
+            mouse_move_smooth(mut cdp, sid, cur_mx, cur_my, tx, ty, timeout_ms)?
+        }
+        cur_mx = tx
+        cur_my = ty
+        std.time.sleep(std.time.millis(step_delay.to_i64()))
+        let (_, sy, anims, tracked, stuck) = sample_motion_state(mut cdp, sid, opts.track_selector, timeout_ms)?
+        cur_scroll_y = sy
+        if anims > active_peak { active_peak = anims }
+        for sk in stuck {
+            if !stuck_all.contains(sk) && stuck_all.len() < 16 {
+                stuck_all.push(sk.clone())
+            }
+        }
+        let tr_opt = tracked
+        if tr_opt is .Some(tr) && tr.found {
+            ever_found_track = true
+            if !have_base_track {
+                have_base_track = true
+                base_tx = tr.x
+                base_ty = tr.y
+                base_op = tr.opacity
+                base_tf = tr.transform.clone()
+            } else {
+                let dx = tr.x - base_tx
+                let dy = tr.y - base_ty
+                let dist = approx_sqrt(dx * dx + dy * dy)
+                if dist > max_moved_px { max_moved_px = dist }
+                let op_d = if tr.opacity >= base_op { tr.opacity - base_op } else { base_op - tr.opacity }
+                if op_d > 0.02 { op_changed = true }
+                if tr.transform != base_tf { tf_changed = true }
+            }
+        }
+        let png = cdp.capture_screenshot_png(sid, false, timeout_ms)?
+        let diff_pct = if raw_frames.len() > 0 {
+            round2(diff_png_bytes_pct(raw_frames[raw_frames.len() - 1], png, 2)?)
+        } else {
+            0.0
+        }
+        if diff_pct > max_diff { max_diff = diff_pct }
+        idx += 1
+        let num_str = if idx < 10 { "0$idx" } else { "$idx" }
+        let fp = std.path.join(out_dir, "frame-$num_str.png")
+        try {
+            std.sys.Fs.write(fp, png)?
+        } catch {
+            err => fail io_error("write motion frame", err),
+        }
+        raw_frames.push(png)
+        frame_metas.push(MotionFrame {
+            index: idx,
+            label: "mouse-${tx},${ty}",
+            path: fp,
+            scroll_y: sy,
+            mouse_x: tx,
+            mouse_y: ty,
+            diff_from_prev_pct: diff_pct,
+            active_animations: anims,
+            tracked,
+        })
+    }
+
+    let (max_gap_ms, est_fps) = stop_raf_monitor(mut cdp, sid, timeout_ms)
+    let events = cdp.drain_events()
+    let (console_errors, raw_failed) = parse_console_and_network_events(events)
+    let failed_requests = filter_network_issues(raw_failed, opts.ignore)
+    cdp.close_target(target_id, timeout_ms)
+
+    let total_scroll_diff = if raw_frames.len() >= 2 {
+        let last_idx = if scroll_steps >= 2 { scroll_steps - 1 } else { raw_frames.len() - 1 }
+        round2(diff_png_bytes_pct(raw_frames[0], raw_frames[last_idx], 2)?)
+    } else {
+        0.0
+    }
+
+    if mode != "mouse" && max_scroll == 0 {
+        warnings.push("page does not scroll vertically (scroll_height <= viewport height)")
+    }
+    if opts.track_selector.len() > 0 && !ever_found_track {
+        warnings.push("tracked selector not found: ${opts.track_selector}")
+    }
+    if stuck_all.len() > 0 {
+        warnings.push("found ${stuck_all.len()} in-viewport section/reveal element(s) stuck at opacity ~0")
+    }
+    if max_diff == 0.0 {
+        warnings.push("no visual change detected between keyframes (check if animations or cursor effects triggered)")
+    }
+
+    let cols: u32 = if raw_frames.len() <= 4 {
+        raw_frames.len().to_u32()
+    } else if raw_frames.len() <= 6 {
+        3
+    } else {
+        4
+    }
+    let max_tile_w: u32 = if opts.mobile { 260 } else { 420 }
+    let strip_png = stitch_filmstrip_png(raw_frames, cols, max_tile_w)?
+    let filmstrip_path = std.path.join(out_dir, "filmstrip.png")
+    try {
+        std.sys.Fs.write(filmstrip_path, strip_png)?
+    } catch {
+        err => fail io_error("write motion filmstrip", err),
+    }
+
+    let motion_json_path = std.path.join(out_dir, "motion.json")
+    let report = MotionReport {
+        url: url.clone(),
+        mode,
+        viewport: vp_name,
+        out_dir: out_dir.clone(),
+        filmstrip_path: filmstrip_path.clone(),
+        motion_json_path: motion_json_path.clone(),
+        scroll_height: init_h,
+        frames_captured: raw_frames.len(),
+        max_frame_diff_pct: max_diff,
+        total_scroll_diff_pct: total_scroll_diff,
+        active_animations_peak: active_peak,
+        tracked_selector: opts.track_selector.clone(),
+        tracked_moved_px: round2(max_moved_px),
+        tracked_opacity_changed: op_changed,
+        tracked_transform_changed: tf_changed,
+        stuck_hidden_count: stuck_all.len(),
+        stuck_hidden_selectors: stuck_all,
+        max_frame_gap_ms: max_gap_ms,
+        estimated_fps: est_fps,
+        frames: frame_metas,
+        console_errors,
+        failed_requests,
+        warnings,
+    }
+    try {
+        std.sys.write_text(motion_json_path, std.json.encode(report))?
+    } catch {
+        err => fail io_error("write motion.json", err),
+    }
+    report
+}
+
+/// Formats a concise human-readable summary of `MotionReport`.
+pub fn format_motion(report: MotionReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("motion (${report.mode}, ${report.viewport}) for ${report.url}: ${report.frames_captured} frames\n")
+    out.push_str("  filmstrip: ${report.filmstrip_path}\n")
+    out.push_str("  report:    ${report.motion_json_path}\n")
+    out.push_str("  diff: max_step=${report.max_frame_diff_pct}%, total=${report.total_scroll_diff_pct}%, active_anims_peak=${report.active_animations_peak}, max_frame_gap_ms=${report.max_frame_gap_ms}, est_fps=${report.estimated_fps}\n")
+    if report.tracked_selector.len() > 0 {
+        out.push_str("  track (${report.tracked_selector}): moved_px=${report.tracked_moved_px}, opacity_changed=${report.tracked_opacity_changed}, transform_changed=${report.tracked_transform_changed}\n")
+    }
+    if report.stuck_hidden_count > 0 {
+        out.push_str("  stuck hidden (${report.stuck_hidden_count}): ${std.text.join(report.stuck_hidden_selectors, ", ")}\n")
+    }
+    for w in report.warnings {
+        out.push_str("  warning: $w\n")
+    }
+    out.to_str() catch { std.Malformed { .. } => "motion formatting error\n" }
+}

@@ -1,18 +1,19 @@
 /// Tests for Step 5: MCP catalog, `initialize`, `tools/list`, and `tools/call` dispatch.
 namespace nazar
 
-test "MCP catalog registers all 8 nazar tools" {
+test "MCP catalog registers all 9 nazar tools" {
     let catalog = build_mcp_catalog()?
     let tools = catalog.tools()
-    assert tools.len() == 8
+    assert tools.len() == 9
     assert tools[0].name == "nazar_capture"
     assert tools[1].name == "nazar_check"
     assert tools[2].name == "nazar_scan"
     assert tools[3].name == "nazar_diff"
-    assert tools[4].name == "nazar_live_status"
-    assert tools[5].name == "nazar_live_feedback"
-    assert tools[6].name == "nazar_live_reload"
-    assert tools[7].name == "nazar_live_decide"
+    assert tools[4].name == "nazar_motion"
+    assert tools[5].name == "nazar_live_status"
+    assert tools[6].name == "nazar_live_feedback"
+    assert tools[7].name == "nazar_live_reload"
+    assert tools[8].name == "nazar_live_decide"
 }
 
 test "MCP session handles initialize and tools/list JSON-RPC messages" {
@@ -36,6 +37,7 @@ test "MCP session handles initialize and tools/list JSON-RPC messages" {
     assert list_reply.contains("nazar_check")
     assert list_reply.contains("nazar_scan")
     assert list_reply.contains("nazar_diff")
+    assert list_reply.contains("nazar_motion")
     assert list_reply.contains("nazar_live_status")
     assert list_reply.contains("nazar_live_feedback")
     assert list_reply.contains("nazar_live_reload")
@@ -46,6 +48,7 @@ test "MCP session handles initialize and tools/list JSON-RPC messages" {
     assert list_reply.contains("storage_state")
     assert list_reply.contains("headers")
     assert list_reply.contains("cookies")
+    assert list_reply.contains("allow_resize")
 }
 
 test "MCP tool dispatch reads feedback, decides, and surfaces errors cleanly" {
@@ -81,5 +84,81 @@ test "MCP tool dispatch reads feedback, decides, and surfaces errors cleanly" {
 
         let unknown_res = handle_mcp_tool_call("does_not_exist", "{}")
         assert unknown_res.is_error()
+    }
+}
+
+test "encode_mcp_image_bytes passes small PNGs, compresses oversized ones, and omits when cap is too tiny" {
+    let small_px: Vec<u8> = Vec.with_capacity(4 * 4 * 4)
+    for _ in 0..16 {
+        small_px.push(20)
+        small_px.push(40)
+        small_px.push(60)
+        small_px.push(255)
+    }
+    let small_png = image.png_encode(image.Image { w: 4, h: 4, pixels: small_px })?
+    match encode_mcp_image_bytes(small_png, MAX_MCP_INLINE_B64_BYTES) {
+        .Inline { content, b64_bytes, compressed } => {
+            assert !compressed
+            assert b64_bytes > 0 && b64_bytes <= MAX_MCP_INLINE_B64_BYTES
+            assert content is .Image { mime_type: "image/png", .. }
+        },
+        .Omitted => assert false,
+    }
+
+    // Build a 1000x750 pseudo-photographic image (hash-mixed smooth patches) where resize + JPEG
+    // beat PNG size dramatically, verifying both JPEG compression and hard budget enforcement.
+    let big_w: u32 = 1000
+    let big_h: u32 = 750
+    let big_px: Vec<u8> = Vec.with_capacity(big_w.to_u64() * big_h.to_u64() * 4)
+    for y in 0..big_h {
+        for x in 0..big_w {
+            let h = (((x.to_u64() * 2654435761) ^ (y.to_u64() * 40503)) & 0x3f).to_u32()
+            let base_r = (x * 255) / big_w
+            let base_g = (y * 255) / big_h
+            let base_b = ((x + y) * 127) / (big_w + big_h)
+            let r: u8 = if base_r + h > 255 { 255 } else { (base_r + h).to_u8() }
+            let g: u8 = if base_g + (h / 2) > 255 { 255 } else { (base_g + (h / 2)).to_u8() }
+            let b: u8 = if base_b + h > 255 { 255 } else { (base_b + h).to_u8() }
+            big_px.push(r)
+            big_px.push(g)
+            big_px.push(b)
+            big_px.push(255)
+        }
+    }
+    let big_png = image.png_encode(image.Image { w: big_w, h: big_h, pixels: big_px })?
+    let big_b64 = ((big_png.len() + 2) / 3) * 4
+    let tight_cap = big_b64 / 2
+    match encode_mcp_image_bytes(big_png, tight_cap) {
+        .Inline { content, b64_bytes, compressed } => {
+            assert compressed
+            assert b64_bytes <= tight_cap
+            assert content is .Image { mime_type: "image/jpeg", .. }
+        },
+        .Omitted => assert false,
+    }
+
+    assert encode_mcp_image_bytes(big_png, 64) is .Omitted
+}
+
+test "MCP nazar_diff keeps strict default and supports allow_resize opt-in" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("nazar-mcp-diff-")?
+        defer try { tmp.close()? } catch { std.sys.IoError { .. } => () }
+        let p_a = std.path.join(tmp.path(), "a.png")
+        let p_b = std.path.join(tmp.path(), "b.png")
+        let p_d = std.path.join(tmp.path(), "diff.png")
+        let px_a: Vec<u8> = Vec.filled(10 * 10 * 4, 255)
+        let px_b: Vec<u8> = Vec.filled(10 * 14 * 4, 255)
+        std.sys.Fs.write(p_a, image.png_encode(image.Image { w: 10, h: 10, pixels: px_a })?)?
+        std.sys.Fs.write(p_b, image.png_encode(image.Image { w: 10, h: 14, pixels: px_b })?)?
+
+        let strict_args = "{\"before_path\":${json_quote(p_a)},\"after_path\":${json_quote(p_b)},\"diff_path\":${json_quote(p_d)}}"
+        let strict_res = handle_mcp_tool_call("nazar_diff", strict_args)
+        assert strict_res.is_error()
+
+        let resize_args = "{\"before_path\":${json_quote(p_a)},\"after_path\":${json_quote(p_b)},\"diff_path\":${json_quote(p_d)},\"allow_resize\":true}"
+        let resize_res = handle_mcp_tool_call("nazar_diff", resize_args)
+        assert !resize_res.is_error()
+        assert std.sys.Fs.exists(p_d)?
     }
 }

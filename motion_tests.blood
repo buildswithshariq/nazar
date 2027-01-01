@@ -1,0 +1,135 @@
+/// Unit and real-Chromium end-to-end tests for `nazar motion` (filmstrip stitching, real CDP
+/// mouseMoved cursor tracking, real CDP mouseWheel scroll-reveal, and stuck opacity:0 detection).
+namespace nazar
+
+/// Builds a tiny solid-color RGBA PNG in memory.
+priv fn make_motion_png(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    let count = w.to_u64() * h.to_u64()
+    for _ in 0..count {
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(255)
+    }
+    image.png_encode(image.Image { w, h, pixels })?
+}
+
+test "parse_motion_mode validates allowed modes" {
+    assert parse_motion_mode("")? == "scroll"
+    assert parse_motion_mode("SCROLL")? == "scroll"
+    assert parse_motion_mode("mouse")? == "mouse"
+    assert parse_motion_mode("both")? == "both"
+    let bad = try {
+        let _ = parse_motion_mode("fly")?
+        false
+    } catch {
+        NazarError.Json { .. } => true,
+        err => fail err,
+    }
+    assert bad
+}
+
+test "diff_png_bytes_pct and stitch_filmstrip_png work purely in memory" {
+    let a = make_motion_png(80, 40, 10, 20, 30)?
+    let b = make_motion_png(80, 40, 200, 100, 50)?
+    assert diff_png_bytes_pct(a, a, 0)? == 0.0
+    assert diff_png_bytes_pct(a, b, 2)? == 100.0
+
+    let frames: Vec<Vec<u8>> = [a, b, make_motion_png(80, 40, 40, 180, 90)?]
+    let strip = stitch_filmstrip_png(frames, 2, 64)?
+    let dec = decode_png(strip)?
+    // 2 cols x 2 rows of 64x32 tiles with 12px outer/inner padding.
+    assert dec.w == 2 * 64 + 3 * 12
+    assert dec.h == 2 * 32 + 3 * 12
+}
+
+test "capture_motion tracks real mouseMoved custom cursor and produces filmstrip.png" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("nazar-motion-mouse-")?
+        defer {
+            let closed = try {
+                tmp.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = closed
+        }
+        let html = "data:text/html,<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='margin:0;background:white;height:900px'><div id='cursor' style='position:fixed;left:0;top:0;width:48px;height:48px;border-radius:24px;background:rgb(239,68,68);pointer-events:none;transform:translate3d(0px,0px,0)'></div><script>window.addEventListener('mousemove',function(e){document.getElementById('cursor').style.transform='translate3d('+e.clientX+'px,'+e.clientY+'px,0)';});</script></body></html>"
+        let report = capture_motion(
+            html,
+            MotionOptions {
+                mode: "mouse",
+                frames: 4,
+                step_delay_ms: 80,
+                wait_ms: 100,
+                track_selector: "#cursor",
+                from_x: 120,
+                from_y: 120,
+                to_x: 720,
+                to_y: 420,
+                out_dir: tmp.path(),
+                chrome: ChromeOptions {},
+            },
+        )?
+        assert report.frames_captured == 4
+        assert report.tracked_moved_px > 200.0
+        assert report.tracked_transform_changed
+        assert report.max_frame_diff_pct > 0.0
+        assert std.sys.Fs.exists(report.filmstrip_path)?
+        assert std.sys.Fs.exists(report.motion_json_path)?
+    }
+}
+
+test "capture_motion detects scroll-reveal transition and flags stuck opacity:0 section" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("nazar-motion-scroll-")?
+        defer {
+            let closed = try {
+                tmp.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = closed
+        }
+        let html = "data:text/html,<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='margin:0;background:white'><section id='hero' style='height:900px;background:rgb(245,245,245)'><h1 style='margin:0;padding:40px'>Top</h1></section><section id='revealed' class='reveal' style='height:900px;background:rgb(20,60,120);color:white;opacity:0'>Revealed</section><section id='stuck-box' class='reveal' style='height:900px;background:rgb(180,20,20);color:white;opacity:0'>Stuck</section><script>window.addEventListener('scroll',function(){if(window.scrollY>300){document.getElementById('revealed').style.opacity='1';}});</script></body></html>"
+        let report = capture_motion(
+            html,
+            MotionOptions {
+                mode: "scroll",
+                frames: 4,
+                step_delay_ms: 100,
+                wait_ms: 100,
+                track_selector: "#revealed",
+                out_dir: tmp.path(),
+                chrome: ChromeOptions {},
+            },
+        )?
+        assert report.frames_captured == 4
+        assert report.total_scroll_diff_pct > 0.0
+        assert report.tracked_opacity_changed
+        assert report.stuck_hidden_count >= 1
+        assert report.stuck_hidden_selectors.contains("#stuck-box")
+        assert std.sys.Fs.exists(report.filmstrip_path)?
+    }
+}
+
+test "check_url_full supports move and wheel actions cleanly" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let html = "data:text/html,<html><head><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='margin:0;height:2000px'><div id='pad' style='width:200px;height:200px'>Hover</div><script>window.addEventListener('mousemove',function(e){document.body.dataset.mx=String(e.clientX);});</script></body></html>"
+        let checks = check_url_full(
+            html,
+            CheckOptions {
+                wait_ms: 100,
+                actions: [
+                    UiAction { kind: "move", selector: "#pad", ms: 60 },
+                    UiAction { kind: "wheel", y: 300, ms: 80 },
+                ],
+                chrome: ChromeOptions {},
+            },
+        )?
+        assert checks.console_errors.len() == 0
+    }
+}

@@ -151,3 +151,56 @@ test "check_url_full runs actions, extra viewport 768px, and quality audit in Ch
         assert checks.audit is .Some(_)
     }
 }
+
+test "crop_element_png rejects out-of-bounds crop cleanly and diff supports opt-in allow_resize" {
+    let png = make_solid_png(40, 40, 10, 20, 30)?
+    let out_of_bounds = try {
+        let _ = crop_element_png(png, 0, 200, 20, 20, 16)?
+        false
+    } catch {
+        NazarError.Io { message } => message.contains("outside image bounds"),
+        err => fail err,
+    }
+    assert out_of_bounds
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("nazar-diff-resize-")?
+        defer {
+            let closed = try {
+                tmp.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = closed
+        }
+        let p_a = std.path.join(tmp.path(), "a.png")
+        let p_b = std.path.join(tmp.path(), "b.png")
+        let p_diff = std.path.join(tmp.path(), "diff.png")
+        std.sys.Fs.write(p_a, make_solid_png(20, 20, 0, 0, 0)?)?
+        std.sys.Fs.write(p_b, make_solid_png(20, 25, 0, 0, 0)?)?
+
+        // Strict default still fails on size mismatch.
+        let strict_failed = try {
+            let _ = diff_png_files(p_a, p_b, p_diff, 2)?
+            false
+        } catch {
+            NazarError.Json { message } => message.contains("image size mismatch"),
+            err => fail err,
+        }
+        assert strict_failed
+
+        // Opt-in allow_resize pads to max(w) x max(h) and counts extra 20x5=100 pixels.
+        let padded = diff_png_files_with_options(p_a, p_b, p_diff, 2, true)?
+        assert padded.size_mismatch
+        assert padded.before_size == "20x20"
+        assert padded.after_size == "20x25"
+        assert padded.width == 20
+        assert padded.height == 25
+        assert padded.total_pixels == 500
+        assert padded.mismatched_pixels == 100
+        let diff_dec = decode_png(std.sys.Fs.read(p_diff)?)?
+        assert diff_dec.w == 20
+        assert diff_dec.h == 25
+    }
+}

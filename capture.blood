@@ -69,17 +69,24 @@ pub struct CaptureReport {
     pub checks: PageChecks,
 }
 
-/// Measures bounding box (for cropping) and compact computed styles of `selector`.
+/// Scrolls `selector` into view immediately, waits for layout to settle, then measures document
+/// coordinates (for clipped screenshot capture) and compact computed styles.
 priv fn inspect_element_for_capture(
     mut cdp: CdpClient,
     session_id: str,
     selector: str,
     timeout_ms: u64,
-) -> (i64, i64, i64, i64, f64, ElementStyles)
+) -> (f64, f64, f64, f64, ElementStyles)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
     fails { NazarError } {
     let sel_q = json_quote(selector)
-    let js = "JSON.stringify((() => { const el = document.querySelector($sel_q); if (!el) return { found: false }; el.scrollIntoView({ block: 'center', inline: 'nearest' }); const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); const vs = (window.visualViewport && window.visualViewport.scale && window.visualViewport.scale > 0) ? window.visualViewport.scale : 1; return { found: true, x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), scale: vs, styles: { selector: $sel_q, display: cs.display, position: cs.position, width: Math.round(r.width) + 'px', height: Math.round(r.height) + 'px', padding: cs.padding, margin: cs.margin, gap: cs.gap, font_family: (cs.fontFamily || '').split(',')[0].trim().replace(/['\"]/g, ''), font_size: cs.fontSize, color: cs.color, background_color: cs.backgroundColor, z_index: cs.zIndex } }; })())"
+    let scroll_js = "JSON.stringify((() => { const el = document.querySelector($sel_q); if (!el) return false; try { el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' }); } catch (_) { el.scrollIntoView({ block: 'center', inline: 'nearest' }); } return true; })())"
+    let found_str = cdp.eval_js_str(session_id, scroll_js, timeout_ms)?
+    if found_str != "true" {
+        fail NazarError.CdpError { method: "capture.selector", message: "selector not found: $selector" }
+    }
+    std.time.sleep(std.time.millis(150))
+    let js = "JSON.stringify((() => { const el = document.querySelector($sel_q); if (!el) return { found: false }; const r = el.getBoundingClientRect(); const cs = getComputedStyle(el); const docW = Math.max(document.documentElement.scrollWidth || 0, document.body ? document.body.scrollWidth : 0, window.innerWidth || 0); const docH = Math.max(document.documentElement.scrollHeight || 0, document.body ? document.body.scrollHeight : 0, window.innerHeight || 0); const pad = 16; const docX = r.left + (window.scrollX || 0); const docY = r.top + (window.scrollY || 0); const x0 = Math.max(0, Math.floor(docX - pad)); const y0 = Math.max(0, Math.floor(docY - pad)); const x1 = Math.min(docW, Math.ceil(docX + r.width + pad)); const y1 = Math.min(docH, Math.ceil(docY + r.height + pad)); return { found: true, rw: Math.round(r.width), rh: Math.round(r.height), x: x0, y: y0, w: Math.max(0, x1 - x0), h: Math.max(0, y1 - y0), styles: { selector: $sel_q, display: cs.display, position: cs.position, width: Math.round(r.width) + 'px', height: Math.round(r.height) + 'px', padding: cs.padding, margin: cs.margin, gap: cs.gap, font_family: (cs.fontFamily || '').split(',')[0].trim().replace(/['\"]/g, ''), font_size: cs.fontSize, color: cs.color, background_color: cs.backgroundColor, z_index: cs.zIndex } }; })())"
     let raw = cdp.eval_js_str(session_id, js, timeout_ms)?
     let bytes = std.bytes.of_str(raw)
     let cur = std.json.Cursor.new(bytes)
@@ -87,12 +94,15 @@ priv fn inspect_element_for_capture(
     if !found {
         fail NazarError.CdpError { method: "capture.selector", message: "selector not found: $selector" }
     }
-    let x = try { cur.i64_or("x", 0)? } catch { std.json.Bad { .. } => 0 }
-    let y = try { cur.i64_or("y", 0)? } catch { std.json.Bad { .. } => 0 }
-    let w = try { cur.i64_or("w", 0)? } catch { std.json.Bad { .. } => 0 }
-    let h = try { cur.i64_or("h", 0)? } catch { std.json.Bad { .. } => 0 }
-    let scale_raw = try { cur.f64_or("scale", 1.0)? } catch { std.json.Bad { .. } => 1.0 }
-    let scale = if scale_raw > 0.0 { scale_raw } else { 1.0 }
+    let rw = try { cur.f64_or("rw", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    let rh = try { cur.f64_or("rh", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    let x = try { cur.f64_or("x", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    let y = try { cur.f64_or("y", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    let w = try { cur.f64_or("w", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    let h = try { cur.f64_or("h", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    if rw <= 0.0 || rh <= 0.0 || w <= 0.0 || h <= 0.0 {
+        fail NazarError.CdpError { method: "capture.selector", message: "selector has zero rendered bounds: $selector" }
+    }
     let st_opt = try { cur.opt_field("styles")? } catch { std.json.Bad { .. } => .None }
     let .Some(sc) = st_opt else {
         fail NazarError.Json { message: "missing element styles payload" }
@@ -112,7 +122,7 @@ priv fn inspect_element_for_capture(
         background_color: try { sc.str_or("background_color", "")? } catch { std.json.Bad { .. } => "" },
         z_index: try { sc.str_or("z_index", "")? } catch { std.json.Bad { .. } => "" },
     }
-    (x, y, w, h, scale, styles)
+    (x, y, w, h, styles)
 }
 
 /// Converts `OffscreenElement` boxes into `PixelRect` values scaled by `visual_scale`.
@@ -189,13 +199,8 @@ pub fn capture_and_check_full(
     let element_path = ""
     let element_styles: Option<ElementStyles> = .None
     if opts.selector.len() > 0 {
-        let (ex, ey, ew, eh, escale, estyles) = inspect_element_for_capture(mut cdp, sid, opts.selector, timeout_ms)?
-        let fresh_png = cdp.capture_screenshot_png(sid, false, timeout_ms)?
-        let sx = (ex.to_f64() * escale).to_i64()
-        let sy = (ey.to_f64() * escale).to_i64()
-        let sw = (ew.to_f64() * escale).to_i64()
-        let sh = (eh.to_f64() * escale).to_i64()
-        let cropped = crop_element_png(fresh_png, sx, sy, sw, sh, 16)?
+        let (ex, ey, ew, eh, estyles) = inspect_element_for_capture(mut cdp, sid, opts.selector, timeout_ms)?
+        let cropped = cdp.capture_screenshot_clip_png(sid, ex, ey, ew, eh, timeout_ms)?
         let ep = std.path.join(out_dir, "element.png")
         try {
             std.sys.Fs.write(ep, cropped)?
@@ -204,6 +209,7 @@ pub fn capture_and_check_full(
         }
         element_path = ep
         element_styles = .Some(estyles)
+        let _ = cdp.eval_js_str(sid, "JSON.stringify((() => { try { window.scrollTo({ top: 0, left: 0, behavior: 'instant' }); } catch (_) { window.scrollTo(0, 0); } return true; })())", timeout_ms)?
     }
 
     // Optional dark desktop screenshot when `--color-scheme both`

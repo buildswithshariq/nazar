@@ -146,3 +146,33 @@ test "captures both color schemes and component selector crop with computed styl
         assert styles.selector == "#hero-cta"
     }
 }
+
+test "captures below-the-fold tall selector on smooth-scroll page without Error.Unsupported" {
+    provide { std.sys.Host, http.LiteralLookup, tls.Disabled } {
+        let tmp = std.r#test.TempDir.with_prefix("nazar-v4-sel-")?
+        defer {
+            let closed = try {
+                tmp.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            let _ = closed
+        }
+        let html = "data:text/html,<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><style>html{scroll-behavior:smooth}body{margin:0;background:white}</style></head><body><div style='height:2200px'>spacer</div><section id='deep-section' style='width:800px;height:1100px;background:rgb(20,40,80);color:white'>Deep Tall Section</section></body></html>"
+        let opts = CheckOptions {
+            wait_ms: 150,
+            selector: "#deep-section",
+            chrome: ChromeOptions {},
+        }
+        let report = capture_and_check_full(html, tmp.path(), false, opts)?
+        assert report.element_path.len() > 0
+        let el_data = std.sys.Fs.read(report.element_path)?
+        let .Some((ew, eh)) = png_dimensions(el_data.view_of()) else {
+            assert false
+            return
+        }
+        assert ew >= 800
+        assert eh >= 1100
+    }
+}

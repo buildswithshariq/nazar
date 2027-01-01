@@ -47,6 +47,26 @@ pub struct ViewportCheck {
     pub offscreen: Vec<OffscreenElement>,
 }
 
+/// One text element failing WCAG AA contrast checks, with its CSS selector and measured ratio.
+@derive(std.Json, std.Show, std.Eq)
+pub struct ContrastIssue {
+    pub selector: str,
+    pub text: str = "",
+    pub ratio: f64 = 0.0,
+    pub threshold: f64 = 4.5,
+    pub color: str = "",
+    pub background: str = "",
+}
+
+/// One interactive element smaller than 44x44px on mobile, with its CSS selector and dimensions.
+@derive(std.Json, std.Show, std.Eq)
+pub struct TapTargetIssue {
+    pub selector: str,
+    pub label: str = "",
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+}
+
 /// Accessibility, contrast, font-load, tap-target, fold, broken-image, clipped-text, WebGL, and perf audit metrics.
 @derive(std.Json, std.Show, std.Eq)
 pub struct QualityAudit {
@@ -65,6 +85,8 @@ pub struct QualityAudit {
     pub lcp_ms: u64 = 0,
     pub unloaded_fonts: Vec<str>,
     pub below_fold_ctas: Vec<str>,
+    pub low_contrast_items: Vec<ContrastIssue> = [],
+    pub small_tap_target_items: Vec<TapTargetIssue> = [],
 }
 
 /// Ignore rules loaded from flags or `.nazarignore` to keep checks signal-only.
@@ -417,7 +439,35 @@ pub fn quality_audit_js(target_width: u64) -> str {
     return [255, 255, 255, 1];
   }
 
+  function selectorFor(el) {
+    if (el.id) return '#' + CSS.escape(el.id);
+    const parts = [];
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 4) {
+      let part = cur.tagName.toLowerCase();
+      if (typeof cur.className === 'string' && cur.className.trim()) {
+        const cls = cur.className.trim().split(/\s+/).slice(0, 2).map(c => '.' + CSS.escape(c)).join('');
+        part += cls;
+      }
+      const parent = cur.parentElement;
+      if (parent && parent.children.length > 1) {
+        let idx = 1;
+        for (const sib of parent.children) {
+          if (sib === cur) break;
+          if (sib.tagName === cur.tagName) idx++;
+        }
+        part += ':nth-of-type(' + idx + ')';
+      }
+      parts.unshift(part);
+      cur = parent;
+      depth++;
+    }
+    return parts.join(' > ');
+  }
+
   let lowContrast = 0;
+  const lowContrastItems = [];
   let clippedText = 0;
   let checkedText = 0;
   for (const el of document.querySelectorAll('p, a, button, label, h1, h2, h3, span, li, div')) {
@@ -425,8 +475,8 @@ pub fn quality_audit_js(target_width: u64) -> str {
     if (el.id && el.id.startsWith('__nazar')) continue;
     const cs = getComputedStyle(el);
     if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.2) continue;
-    const ownText = Array.from(el.childNodes).filter(n => n.nodeType === 3 && n.textContent.trim().length > 0).length > 0;
-    if (!ownText) continue;
+    const ownTextNode = Array.from(el.childNodes).find(n => n.nodeType === 3 && n.textContent.trim().length > 0);
+    if (!ownTextNode) continue;
     checkedText++;
     const ovClip = cs.overflowX === 'hidden' || cs.overflowX === 'clip' || cs.overflowY === 'hidden' || cs.overflowY === 'clip';
     if (ovClip && cs.textOverflow !== 'ellipsis') {
@@ -441,22 +491,41 @@ pub fn quality_audit_js(target_width: u64) -> str {
     const ratio = (l1 + 0.05) / (l2 + 0.05);
     const fontSize = parseFloat(cs.fontSize) || 16;
     const threshold = fontSize >= 24 ? 3.0 : 4.5;
-    if (ratio < threshold) lowContrast++;
+    if (ratio < threshold) {
+      lowContrast++;
+      if (lowContrastItems.length < 20) {
+        lowContrastItems.push({
+          selector: selectorFor(el),
+          text: ownTextNode.textContent.trim().slice(0, 40),
+          ratio: Math.round(ratio * 100) / 100,
+          threshold: threshold,
+          color: cs.color,
+          background: 'rgb(' + Math.round(bg[0]) + ', ' + Math.round(bg[1]) + ', ' + Math.round(bg[2]) + ')',
+        });
+      }
+    }
   }
 
   const unloadedFonts = [];
   if (document.fonts) {
+    const famState = new Map();
     for (const f of document.fonts) {
-      if (f.status === 'error' || f.status === 'unloaded') {
-        const label = f.family.replace(/['"]/g, '');
-        if (label && !unloadedFonts.includes(label) && unloadedFonts.length < 10) {
-          unloadedFonts.push(label);
-        }
+      const label = (f.family || '').replace(/['"]/g, '').trim();
+      if (!label) continue;
+      const st = famState.get(label) || { loaded: false, errored: false };
+      if (f.status === 'loaded') st.loaded = true;
+      if (f.status === 'error') st.errored = true;
+      famState.set(label, st);
+    }
+    for (const [label, st] of famState.entries()) {
+      if ((st.errored || !st.loaded) && unloadedFonts.length < 10) {
+        unloadedFonts.push(label);
       }
     }
   }
 
   let smallTapTargets = 0;
+  const smallTapTargetItems = [];
   const belowFoldCtas = [];
   const foldH = 844;
   for (const el of document.querySelectorAll('a, button, input[type="submit"], input[type="button"]')) {
@@ -465,10 +534,18 @@ pub fn quality_audit_js(target_width: u64) -> str {
     if (cs.display === 'none' || cs.visibility === 'hidden') continue;
     const r = el.getBoundingClientRect();
     if (r.width === 0 || r.height === 0) continue;
+    const label = (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 48);
     if (isMobileTarget && (r.width < 44 || r.height < 44)) {
       smallTapTargets++;
+      if (smallTapTargetItems.length < 20) {
+        smallTapTargetItems.push({
+          selector: selectorFor(el),
+          label: label.slice(0, 40),
+          width: Math.round(r.width),
+          height: Math.round(r.height),
+        });
+      }
     }
-    const label = (el.innerText || el.getAttribute('aria-label') || '').trim().slice(0, 48);
     if (isMobileTarget && label && r.top >= foldH && belowFoldCtas.length < 8) {
       belowFoldCtas.push(label);
     }
@@ -518,6 +595,8 @@ pub fn quality_audit_js(target_width: u64) -> str {
     lcp_ms: lcpMs,
     unloaded_fonts: unloadedFonts,
     below_fold_ctas: belowFoldCtas,
+    low_contrast_items: lowContrastItems,
+    small_tap_target_items: smallTapTargetItems,
   };
 })("#
     "$body$target_width))"
@@ -754,6 +833,44 @@ pub fn parse_quality_audit(json_str: str) -> QualityAudit fails { NazarError } {
             }
         }
     }
+    let low_contrast_items: Vec<ContrastIssue> = []
+    let lc_opt = try { cur.opt_field("low_contrast_items")? } catch { std.json.Bad { .. } => .None }
+    if lc_opt is .Some(lcc) {
+        let lc = lcc
+        loop {
+            let next = try { lc.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(el) = next else { break }
+            let sel = try { el.str_or("selector", "")? } catch { std.json.Bad { .. } => "" }
+            if sel.len() > 0 {
+                low_contrast_items.push(ContrastIssue {
+                    selector: sel,
+                    text: try { el.str_or("text", "")? } catch { std.json.Bad { .. } => "" },
+                    ratio: try { el.f64_or("ratio", 0.0)? } catch { std.json.Bad { .. } => 0.0 },
+                    threshold: try { el.f64_or("threshold", 4.5)? } catch { std.json.Bad { .. } => 4.5 },
+                    color: try { el.str_or("color", "")? } catch { std.json.Bad { .. } => "" },
+                    background: try { el.str_or("background", "")? } catch { std.json.Bad { .. } => "" },
+                })
+            }
+        }
+    }
+    let small_tap_target_items: Vec<TapTargetIssue> = []
+    let tt_opt = try { cur.opt_field("small_tap_target_items")? } catch { std.json.Bad { .. } => .None }
+    if tt_opt is .Some(ttc) {
+        let tt = ttc
+        loop {
+            let next = try { tt.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(el) = next else { break }
+            let sel = try { el.str_or("selector", "")? } catch { std.json.Bad { .. } => "" }
+            if sel.len() > 0 {
+                small_tap_target_items.push(TapTargetIssue {
+                    selector: sel,
+                    label: try { el.str_or("label", "")? } catch { std.json.Bad { .. } => "" },
+                    width: try { el.u64_or("width", 0)? } catch { std.json.Bad { .. } => 0 },
+                    height: try { el.u64_or("height", 0)? } catch { std.json.Bad { .. } => 0 },
+                })
+            }
+        }
+    }
     QualityAudit {
         has_viewport_meta: try { cur.bool_or("has_viewport_meta", true)? } catch { std.json.Bad { .. } => true },
         webgl_available: try { cur.bool_or("webgl_available", false)? } catch { std.json.Bad { .. } => false },
@@ -770,6 +887,8 @@ pub fn parse_quality_audit(json_str: str) -> QualityAudit fails { NazarError } {
         lcp_ms: try { cur.u64_or("lcp_ms", 0)? } catch { std.json.Bad { .. } => 0 },
         unloaded_fonts,
         below_fold_ctas,
+        low_contrast_items,
+        small_tap_target_items,
     }
 }
 
@@ -873,6 +992,18 @@ pub fn format_checks(checks: PageChecks) -> str {
     }
     if checks.audit is .Some(a) {
         out.push_str("  audit: viewport_meta=${a.has_viewport_meta}, webgl=${a.webgl_available}, alt_missing=${a.missing_alt_images}, broken_imgs=${a.broken_images}, unlabeled_inputs=${a.unlabeled_inputs}, empty_controls=${a.empty_buttons_links}, heading_skips=${a.heading_skips}, low_contrast=${a.low_contrast_count}, clipped_text=${a.clipped_text_count}, small_taps=${a.small_tap_targets}, cls=${a.cls}, dcl_ms=${a.dom_content_loaded_ms}, lcp_ms=${a.lcp_ms}\n")
+        if a.low_contrast_items.len() > 0 {
+            out.push_str("  low-contrast elements:\n")
+            for item in a.low_contrast_items {
+                out.push_str("    - ${item.selector} (ratio=${item.ratio}/${item.threshold}, fg=${item.color}, bg=${item.background})\n")
+            }
+        }
+        if a.small_tap_target_items.len() > 0 {
+            out.push_str("  small tap targets:\n")
+            for item in a.small_tap_target_items {
+                out.push_str("    - ${item.selector} (${item.width}x${item.height}px)\n")
+            }
+        }
         if a.below_fold_ctas.len() > 0 {
             out.push_str("  below-fold CTAs (mobile): ${std.text.join(a.below_fold_ctas, ", ")}\n")
         }

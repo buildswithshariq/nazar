@@ -692,12 +692,70 @@ pub fn CdpClient.capture_screenshot_png(
     }
 }
 
+/// Captures a clipped PNG region in document CSS coordinates (works below the fold and for tall sections).
+pub fn CdpClient.capture_screenshot_clip_png(
+    mut c: CdpClient,
+    session_id: str,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    timeout_ms: u64,
+) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let cx = if x > 0.0 { x } else { 0.0 }
+    let cy = if y > 0.0 { y } else { 0.0 }
+    let cw = if width >= 1.0 { width } else { 1.0 }
+    let ch = if height >= 1.0 { height } else { 1.0 }
+    let params = "{\"format\":\"png\",\"captureBeyondViewport\":true,\"clip\":{\"x\":$cx,\"y\":$cy,\"width\":$cw,\"height\":$ch,\"scale\":1}}"
+    let resp = c.send("Page.captureScreenshot", params, .Some(session_id.clone()), timeout_ms)?
+    let b64 = extract_result_str(resp, "data")?
+    try {
+        std.enc.base64_decode_vec(std.bytes.of_str(b64), .Standard)?
+    } catch {
+        err => fail NazarError.Json { message: "invalid base64 clipped screenshot data at byte ${err.at}" },
+    }
+}
+
 /// Returns and clears all buffered CDP events (used by error/network checks in Step 2).
 pub fn CdpClient.drain_events(mut c: CdpClient) -> Vec<str> {
     std.mem.replace(mut c.events, [])
 }
 
-/// One interactive browser step executed before screenshots/checks (`click`, `type`, `scroll`, `hover`, `wait`).
+/// Sends a real CDP `Input.dispatchMouseEvent` (`mouseMoved`) to `(x, y)` in viewport CSS pixels.
+/// Triggers `mousemove`-driven custom cursors, spotlights, magnetic buttons, and 3D tilt effects.
+pub fn CdpClient.mouse_move(
+    mut c: CdpClient,
+    session_id: str,
+    x: f64,
+    y: f64,
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let params = "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y,\"button\":\"none\"}"
+    let _ = c.send("Input.dispatchMouseEvent", params, .Some(session_id.clone()), timeout_ms)?
+}
+
+/// Sends a real CDP `Input.dispatchMouseEvent` (`mouseWheel`) at `(x, y)` with `(delta_x, delta_y)`.
+/// Triggers scroll-jacked and smooth-scroll engines (Lenis, GSAP ScrollTrigger, wheel listeners).
+pub fn CdpClient.mouse_wheel(
+    mut c: CdpClient,
+    session_id: str,
+    x: f64,
+    y: f64,
+    delta_x: f64,
+    delta_y: f64,
+    timeout_ms: u64,
+)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls }
+    fails { NazarError } {
+    let params = "{\"type\":\"mouseWheel\",\"x\":$x,\"y\":$y,\"deltaX\":$delta_x,\"deltaY\":$delta_y}"
+    let _ = c.send("Input.dispatchMouseEvent", params, .Some(session_id.clone()), timeout_ms)?
+}
+
+/// One interactive browser step executed before screenshots/checks (`click`, `type`, `scroll`, `hover`, `move`, `wheel`, `wait`).
 @derive(std.Json, std.Show, std.Eq)
 pub struct UiAction {
     pub kind: str,
@@ -864,6 +922,29 @@ pub fn CdpClient.run_actions(
                 fail NazarError.CdpError { method: "action.scroll", message: "selector not found: ${act.selector}" }
             }
             std.time.sleep(std.time.millis(180))
+        } else if act.kind == "move" {
+            let (tx, ty) = if act.selector.len() > 0 {
+                let sel_q = json_quote(act.selector)
+                let js = "JSON.stringify((() => { const el = document.querySelector($sel_q); if (!el) return { ok: false }; el.scrollIntoView({ behavior: 'instant', block: 'center' }); const r = el.getBoundingClientRect(); return { ok: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })())"
+                let raw = c.eval_js_str(session_id, js, timeout_ms)?
+                let cur = std.json.Cursor.new(std.bytes.of_str(raw))
+                let ok = try { cur.bool_or("ok", false)? } catch { std.json.Bad { .. } => false }
+                if !ok {
+                    fail NazarError.CdpError { method: "action.move", message: "selector not found: ${act.selector}" }
+                }
+                let rx = try { cur.f64_or("x", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+                let ry = try { cur.f64_or("y", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+                (rx, ry)
+            } else {
+                (act.x.to_f64(), act.y.to_f64())
+            }
+            c.mouse_move(session_id, tx, ty, timeout_ms)?
+            let ms = if act.ms == 0 { 100 } else if act.ms > 5_000 { 5_000 } else { act.ms }
+            std.time.sleep(std.time.millis(ms.to_i64()))
+        } else if act.kind == "wheel" {
+            c.mouse_wheel(session_id, 400.0, 400.0, act.x.to_f64(), act.y.to_f64(), timeout_ms)?
+            let ms = if act.ms == 0 { 180 } else if act.ms > 5_000 { 5_000 } else { act.ms }
+            std.time.sleep(std.time.millis(ms.to_i64()))
         } else if act.kind == "wait" {
             let ms = if act.ms > 30_000 { 30_000 } else { act.ms }
             if ms > 0 {

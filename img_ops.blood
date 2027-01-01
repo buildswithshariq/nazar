@@ -23,6 +23,9 @@ pub struct VisualDiffReport {
     pub changed_percent: f64,
     pub max_delta: u8,
     pub dirty: Option<PixelRect>,
+    pub size_mismatch: bool = false,
+    pub before_size: str = "",
+    pub after_size: str = "",
 }
 
 /// Default decode caps large enough for full-page desktop screenshots (up to 40M pixels).
@@ -63,20 +66,32 @@ pub fn crop_element_png(
     pad: i64,
 ) -> Vec<u8> fails { NazarError } {
     let img = decode_png(png_bytes)?
+    if img.w == 0 || img.h == 0 {
+        fail NazarError.Io { message: "crop source image has zero dimensions" }
+    }
+    let iw = img.w.to_i64()
+    let ih = img.h.to_i64()
+    if x + w <= 0 || y + h <= 0 || x >= iw || y >= ih {
+        fail NazarError.Io {
+            message: "crop rectangle (${x},${y} ${w}x${h}) lies outside image bounds (${img.w}x${img.h})",
+        }
+    }
     let x0 = clamp_coord(x - pad, img.w)
     let y0 = clamp_coord(y - pad, img.h)
     let x1 = clamp_coord(x + w + pad, img.w)
     let y1 = clamp_coord(y + h + pad, img.h)
-    let cw = if x1 > x0 { x1 - x0 } else { 1 }
-    let ch = if y1 > y0 { y1 - y0 } else { 1 }
-    let cw_final = if x0 + cw > img.w { img.w - x0 } else { cw }
-    let ch_final = if y0 + ch > img.h { img.h - y0 } else { ch }
+    let x0_safe = if x0 >= img.w { img.w - 1 } else { x0 }
+    let y0_safe = if y0 >= img.h { img.h - 1 } else { y0 }
+    let cw = if x1 > x0_safe { x1 - x0_safe } else { 1 }
+    let ch = if y1 > y0_safe { y1 - y0_safe } else { 1 }
+    let cw_final = if x0_safe + cw > img.w { img.w - x0_safe } else { cw }
+    let ch_final = if y0_safe + ch > img.h { img.h - y0_safe } else { ch }
 
     let out_len = cw_final.to_u64() * ch_final.to_u64() * 4
     let out_pixels: Vec<u8> = Vec.with_capacity(out_len)
     for row in 0..ch_final {
-        let src_y = (y0 + row).to_u64()
-        let src_off = (src_y * img.w.to_u64() + x0.to_u64()) * 4
+        let src_y = (y0_safe + row).to_u64()
+        let src_off = (src_y * img.w.to_u64() + x0_safe.to_u64()) * 4
         let row_bytes = cw_final.to_u64() * 4
         for b in 0..row_bytes {
             out_pixels.push(img.pixels[src_off + b])
@@ -172,13 +187,27 @@ priv fn pixel_delta(a: [u8], b: [u8], off: u64) -> u8 {
     mut_max
 }
 
-/// Compares two PNG images using Blood's `image.diff`, writes a visual diff PNG if `diff_out_path`
-/// is non-empty, and returns the percentage of changed pixels and dirty bounding box.
+/// Compares two PNG images strictly (fails on size mismatch), writes a visual diff PNG if
+/// `diff_out_path` is non-empty, and returns the percentage of changed pixels and dirty bounding box.
 pub fn diff_png_files(
     before_path: str,
     after_path: str,
     diff_out_path: str,
     tolerance: u8,
+) -> VisualDiffReport
+    needs { std.sys.Fs }
+    fails { NazarError } {
+    diff_png_files_with_options(before_path, after_path, diff_out_path, tolerance, false)?
+}
+
+/// Compares two PNG images, optionally padding mismatched dimensions to `max(w) x max(h)`
+/// when `allow_resize` is true (extra non-overlapping area counts as mismatched).
+pub fn diff_png_files_with_options(
+    before_path: str,
+    after_path: str,
+    diff_out_path: str,
+    tolerance: u8,
+    allow_resize: bool,
 ) -> VisualDiffReport
     needs { std.sys.Fs }
     fails { NazarError } {
@@ -190,9 +219,124 @@ pub fn diff_png_files(
     }
     let before = decode_png(before_bytes)?
     let after = decode_png(after_bytes)?
+    let before_size = "${before.w}x${before.h}"
+    let after_size = "${after.w}x${after.h}"
     if before.w != after.w || before.h != after.h {
-        fail NazarError.Json {
-            message: "image size mismatch: before=${before.w}x${before.h} vs after=${after.w}x${after.h}",
+        if !allow_resize {
+            fail NazarError.Json {
+                message: "image size mismatch: before=$before_size vs after=$after_size",
+            }
+        }
+        let cw = if before.w >= after.w { before.w } else { after.w }
+        let ch = if before.h >= after.h { before.h } else { after.h }
+        let total = cw.to_u64() * ch.to_u64()
+        let mismatched: u64 = 0
+        let max_delta: u8 = 0
+        let has_dirty = false
+        let min_x: u32 = cw
+        let min_y: u32 = ch
+        let max_x: u32 = 0
+        let max_y: u32 = 0
+        let write_diff = diff_out_path.len() > 0
+        let diff_pixels: Vec<u8> = if write_diff { Vec.with_capacity(total * 4) } else { [] }
+        for y in 0..ch {
+            for x in 0..cw {
+                let in_b = x < before.w && y < before.h
+                let in_a = x < after.w && y < after.h
+                let is_diff = false
+                let d: u8 = 0
+                if in_b && in_a {
+                    let off_b = (y.to_u64() * before.w.to_u64() + x.to_u64()) * 4
+                    let off_a = (y.to_u64() * after.w.to_u64() + x.to_u64()) * 4
+                    let cur_max: u8 = 0
+                    for c in 0..4 {
+                        let va = before.pixels[off_b + c]
+                        let vb = after.pixels[off_a + c]
+                        let cd = if va >= vb { va - vb } else { vb - va }
+                        if cd > cur_max {
+                            cur_max = cd
+                        }
+                    }
+                    d = cur_max
+                    is_diff = d > tolerance
+                } else if in_b || in_a {
+                    d = 255
+                    is_diff = true
+                }
+                if is_diff {
+                    mismatched += 1
+                    if d > max_delta {
+                        max_delta = d
+                    }
+                    if !has_dirty {
+                        has_dirty = true
+                        min_x = x
+                        min_y = y
+                        max_x = x
+                        max_y = y
+                    } else {
+                        if x < min_x { min_x = x }
+                        if y < min_y { min_y = y }
+                        if x > max_x { max_x = x }
+                        if y > max_y { max_y = y }
+                    }
+                }
+                if write_diff {
+                    if is_diff {
+                        diff_pixels.push(255)
+                        diff_pixels.push(45)
+                        diff_pixels.push(95)
+                        diff_pixels.push(255)
+                    } else if in_a {
+                        let off_a = (y.to_u64() * after.w.to_u64() + x.to_u64()) * 4
+                        diff_pixels.push(after.pixels[off_a] / 3)
+                        diff_pixels.push(after.pixels[off_a + 1] / 3)
+                        diff_pixels.push(after.pixels[off_a + 2] / 3)
+                        diff_pixels.push(255)
+                    } else {
+                        diff_pixels.push(16)
+                        diff_pixels.push(16)
+                        diff_pixels.push(20)
+                        diff_pixels.push(255)
+                    }
+                }
+            }
+        }
+        if write_diff {
+            let diff_img = image.Image { w: cw, h: ch, pixels: diff_pixels }
+            let encoded = try { image.png_encode(diff_img)? } catch {
+                err => fail NazarError.Io { message: "diff png encode failed: ${std.text.show(err)}" },
+            }
+            try {
+                std.sys.Fs.write(diff_out_path, encoded)?
+            } catch {
+                err => fail io_error("write diff png", err),
+            }
+        }
+        let pct = if total > 0 {
+            (mismatched.to_f64() * 100.0) / total.to_f64()
+        } else {
+            0.0
+        }
+        let dirty: Option<PixelRect> = if has_dirty {
+            .Some(PixelRect { x: min_x, y: min_y, w: (max_x - min_x) + 1, h: (max_y - min_y) + 1 })
+        } else {
+            .None
+        }
+        return VisualDiffReport {
+            before_path: before_path.clone(),
+            after_path: after_path.clone(),
+            diff_path: diff_out_path.clone(),
+            width: cw,
+            height: ch,
+            total_pixels: total,
+            mismatched_pixels: mismatched,
+            changed_percent: pct,
+            max_delta,
+            dirty,
+            size_mismatch: true,
+            before_size,
+            after_size,
         }
     }
     let report = try {
@@ -254,5 +398,131 @@ pub fn diff_png_files(
         changed_percent: pct,
         max_delta: report.max_delta,
         dirty,
+        size_mismatch: false,
+        before_size,
+        after_size,
+    }
+}
+
+/// Computes percent of changed pixels (0.0..=100.0) between two in-memory PNG buffers.
+/// Handles mismatched dimensions safely by comparing over `max(w) x max(h)`.
+pub fn diff_png_bytes_pct(before_bytes: [u8], after_bytes: [u8], tolerance: u8) -> f64 fails { NazarError } {
+    let before = decode_png(before_bytes)?
+    let after = decode_png(after_bytes)?
+    let cw = if before.w >= after.w { before.w } else { after.w }
+    let ch = if before.h >= after.h { before.h } else { after.h }
+    let total = cw.to_u64() * ch.to_u64()
+    if total == 0 {
+        return 0.0
+    }
+    let mismatched: u64 = 0
+    for y in 0..ch {
+        for x in 0..cw {
+            let in_b = x < before.w && y < before.h
+            let in_a = x < after.w && y < after.h
+            if in_b && in_a {
+                let off_b = (y.to_u64() * before.w.to_u64() + x.to_u64()) * 4
+                let off_a = (y.to_u64() * after.w.to_u64() + x.to_u64()) * 4
+                let max_d: u8 = 0
+                for c in 0..4 {
+                    let va = before.pixels[off_b + c]
+                    let vb = after.pixels[off_a + c]
+                    let d = if va >= vb { va - vb } else { vb - va }
+                    if d > max_d {
+                        max_d = d
+                    }
+                }
+                if max_d > tolerance {
+                    mismatched += 1
+                }
+            } else if in_b || in_a {
+                mismatched += 1
+            }
+        }
+    }
+    (mismatched.to_f64() * 100.0) / total.to_f64()
+}
+
+/// Stitches keyframe PNGs into a single dark-framed storyboard contact-sheet PNG (`filmstrip.png`).
+/// Uses Blood's pure `image` package (zero external tools like ffmpeg required).
+pub fn stitch_filmstrip_png(frames: [Vec<u8>], cols: u32, max_tile_w: u32) -> Vec<u8> fails { NazarError } {
+    if frames.len() == 0 {
+        fail NazarError.Io { message: "filmstrip requires at least 1 frame" }
+    }
+    let n = frames.len()
+    let eff_cols: u32 = if cols == 0 {
+        1
+    } else if cols.to_u64() > n {
+        n.to_u32()
+    } else {
+        cols
+    }
+    let rows: u32 = ((n + eff_cols.to_u64() - 1) / eff_cols.to_u64()).to_u32()
+    let tile_limit: u32 = if max_tile_w >= 32 { max_tile_w } else { 32 }
+
+    let first = decode_png(frames[0])?
+    let first_w = first.w
+    let first_h = first.h
+    if first_w == 0 || first_h == 0 {
+        fail NazarError.Io { message: "first filmstrip frame has zero dimensions" }
+    }
+    let tile_w: u32 = if first_w <= tile_limit { first_w } else { tile_limit }
+    let tile_h_raw = ((first_h.to_f64() * tile_w.to_f64()) / first_w.to_f64()).to_u32()
+    let tile_h: u32 = if tile_h_raw >= 1 { tile_h_raw } else { 1 }
+
+    let pad: u32 = 12
+    let canvas_w = eff_cols * tile_w + (eff_cols + 1) * pad
+    let canvas_h = rows * tile_h + (rows + 1) * pad
+    let total_bytes = canvas_w.to_u64() * canvas_h.to_u64() * 4
+    let pixels: Vec<u8> = Vec.with_capacity(total_bytes)
+    let npix = canvas_w.to_u64() * canvas_h.to_u64()
+    for _ in 0..npix {
+        pixels.push(15)
+        pixels.push(17)
+        pixels.push(21)
+        pixels.push(255)
+    }
+
+    for i in 0..n {
+        let src = decode_png(frames[i])?
+        let tile = if src.w == tile_w && src.h == tile_h {
+            src
+        } else {
+            try { image.resize_with_cap(src, tile_w, tile_h, 40_000_000)? } catch {
+                err => fail NazarError.Io { message: "filmstrip resize failed: ${std.text.show(err)}" },
+            }
+        }
+        let col = (i % eff_cols.to_u64()).to_u32()
+        let row = (i / eff_cols.to_u64()).to_u32()
+        let ox = pad + col * (tile_w + pad)
+        let oy = pad + row * (tile_h + pad)
+        // Subtle 2px border around each frame so dark and light UIs stand out cleanly.
+        draw_rect_outline(
+            mut pixels,
+            canvas_w,
+            canvas_h,
+            PixelRect {
+                x: if ox >= 2 { ox - 2 } else { 0 },
+                y: if oy >= 2 { oy - 2 } else { 0 },
+                w: tile_w + 3,
+                h: tile_h + 3,
+            },
+            2,
+            56,
+            64,
+            82,
+        )
+        for y in 0..tile_h {
+            let dst_off = (((oy + y).to_u64() * canvas_w.to_u64()) + ox.to_u64()) * 4
+            let src_off = (y.to_u64() * tile_w.to_u64()) * 4
+            let row_bytes = tile_w.to_u64() * 4
+            for b in 0..row_bytes {
+                pixels[dst_off + b] = tile.pixels[src_off + b]
+            }
+        }
+    }
+    let out = image.Image { w: canvas_w, h: canvas_h, pixels }
+    try { image.png_encode(out)? } catch {
+        err => fail NazarError.Io { message: "filmstrip png encode failed: ${std.text.show(err)}" },
     }
 }

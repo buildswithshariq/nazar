@@ -44,5 +44,13 @@ nazar capture <LOCAL_URL> --selector "#hero" -o .nazar/hero-check --json
 
 Inspect `element.png` and `element_styles` (`padding`, `gap`, `font_size`, `color`, `background_color`) and tune spacing, type scale, and alignment until visual proportions match on both `1440px` and `390px`.
 
-### 5. Final Verification
-Run `nazar check <LOCAL_URL> --viewports 390,768,1280,1440 --color-scheme both --fail-on-issues --json` to confirm zero overflow, zero broken images, zero contrast errors, and clean mobile ergonomics.
+### 5. Final Verification (Layout + Motion)
+Run:
+```sh
+nazar check <LOCAL_URL> --viewports 390,768,1280,1440 --color-scheme both --fail-on-issues --json
+```
+Confirm zero overflow, zero broken images, zero contrast errors (fixing exact selectors from `low_contrast_items`), and clean mobile tap targets (from `small_tap_target_items`). If the page includes scroll-reveal, parallax, or a custom cursor, also run `nazar-motion-qa`:
+```sh
+nazar motion <LOCAL_URL> --mode both --frames 6 -o .nazar/build-motion --json
+```
+Verify `stuck_hidden_count == 0` and visually inspect `filmstrip.png`.

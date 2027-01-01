@@ -7,7 +7,7 @@ priv fn make_tool(name: str, description: str, schema_json: str) -> mcp.Tool fai
     mcp.Tool.new(name.clone(), description.clone(), move schema)
 }
 
-/// Builds the full nazar MCP tool catalog (8 tools).
+/// Builds the full nazar MCP tool catalog (9 tools).
 pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
     let tools: Vec<mcp.Tool> = [
         make_tool(
@@ -27,8 +27,13 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
         )?,
         make_tool(
             "nazar_diff",
-            "Compare two PNG screenshots pixel by pixel using Blood's image.diff, write a highlighted diff PNG, and return changed_percent, mismatched_pixels, and dirty bounding box.",
-            r#"{"type":"object","properties":{"before_path":{"type":"string","description":"Path to before PNG"},"after_path":{"type":"string","description":"Path to after PNG"},"diff_path":{"type":"string","description":"Path to write highlighted diff PNG (optional)"},"tolerance":{"type":"integer","description":"Per-channel tolerance 0-255 (default 2)"}},"required":["before_path","after_path"]}"#,
+            "Compare two PNG screenshots pixel by pixel using Blood's image.diff, write a highlighted diff PNG, and return changed_percent, mismatched_pixels, and dirty bounding box (supports allow_resize for padded diffing on slight height/width shifts).",
+            r#"{"type":"object","properties":{"before_path":{"type":"string","description":"Path to before PNG"},"after_path":{"type":"string","description":"Path to after PNG"},"diff_path":{"type":"string","description":"Path to write highlighted diff PNG (optional)"},"tolerance":{"type":"integer","description":"Per-channel tolerance 0-255 (default 2)"},"allow_resize":{"type":"boolean","description":"Pad mismatched dimensions to max(w) x max(h) instead of failing (default false)"}},"required":["before_path","after_path"]}"#,
+        )?,
+        make_tool(
+            "nazar_motion",
+            "Capture scroll-reveal, parallax, GSAP/Lenis wheel scroll, and custom-cursor mouseMoved motion as a stitched filmstrip.png plus motion.json (per-frame diffs, active animations, rAF frame gaps, tracked selector transform/opacity/movement delta, and stuck opacity:0 reveal detection). Optionally return filmstrip.png inline via include_images.",
+            r#"{"type":"object","properties":{"url":{"type":"string","description":"URL to inspect"},"mode":{"type":"string","enum":["scroll","mouse","both"],"description":"Motion sweep mode (default scroll)"},"frames":{"type":"integer","description":"Keyframes to capture, 2-12 (default 5)"},"step_delay_ms":{"type":"integer","description":"Settle delay per step in ms (default 220)"},"track_selector":{"type":"string","description":"CSS selector to track position, opacity, and transform across keyframes (e.g. .cursor, .reveal)"},"from_x":{"type":"integer","description":"Start mouse X for mouse/both mode (default 180)"},"from_y":{"type":"integer","description":"Start mouse Y for mouse/both mode (default 220)"},"to_x":{"type":"integer","description":"End mouse X for mouse/both mode (default 1120)"},"to_y":{"type":"integer","description":"End mouse Y for mouse/both mode (default 620)"},"mobile":{"type":"boolean","description":"Use 390x844 mobile viewport instead of 1440x900"},"out_dir":{"type":"string","description":"Output directory (default .nazar/motion)"},"wait_ms":{"type":"integer","description":"Initial settle delay in ms"},"wait_idle":{"type":"boolean","description":"Wait until network requests go idle"},"wait_for":{"type":"string","description":"CSS selector to wait for before motion sweep"},"wait_text_gone":{"type":"string","description":"Loading text to wait to disappear"},"color_scheme":{"type":"string","enum":["light","dark","both"],"description":"Emulate prefers-color-scheme"},"reduced_motion":{"type":"boolean","description":"Emulate prefers-reduced-motion: reduce"},"headers":{"type":"array","items":{"type":"string"},"description":"Extra HTTP headers (Key: Value)"},"cookies":{"type":"array","items":{"type":"string"},"description":"Cookies (name=value)"},"storage_state":{"type":"string","description":"Path to JSON storage-state file"},"enable_webgl":{"type":"boolean","description":"Enable software WebGL (SwiftShader)"},"ignore_401":{"type":"boolean","description":"Ignore HTTP 401 failed requests"},"include_images":{"type":"boolean","description":"Return stitched filmstrip.png inline (size-guarded)"},"visible":{"type":"boolean","description":"Show visible Chrome window"}},"required":["url"]}"#,
         )?,
         make_tool(
             "nazar_live_status",
@@ -58,19 +63,100 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
 pub fn new_mcp_session() -> mcp.Session fails { mcp.Error } {
     let config = mcp.Session.Config.new("nazar", "0.3.0")
     config.instructions = .Some(
-        "Use nazar tools to visually inspect websites: nazar_capture (supports wait_idle, color_scheme, reduced_motion, selector, auth headers/cookies/storage_state, actions_json, viewports, enable_webgl, include_images), nazar_check (full console/network/iframe/overflow/a11y/contrast/broken_images/clipped_text/font/fold/WebGL/CLS/LCP audit), nazar_scan (polite robots.txt scan with #hex colors and full errors), nazar_diff (pixel diff PNGs), and nazar_live_* (status, feedback, reload with visual diff, decide). Whenever using nazar (or doing website QA, teardown, UI recreation, component polish, live review, or auth flow audits), ALWAYS read and follow the matching nazar-* skill first without waiting for the user to mention it: nazar-responsive-qa, nazar-ui-clone, nazar-site-teardown, nazar-component-polish, nazar-live-review, or nazar-auth-flow-check.",
+        "Use ALL nazar capabilities seamlessly to visually inspect websites: nazar_capture (desktop/mobile/dark screenshots, --selector element.png crop with computed styles, wait_idle/wait_for/wait_text_gone, color_scheme, reduced_motion, auth headers/cookies/storage_state, actions_json including click/type/scroll/hover/move/wheel/wait, viewports, enable_webgl, size-guarded include_images), nazar_check (console/exception with 1-indexed line, failed requests with iframe source_frame, overflow, a11y, low_contrast_items & small_tap_target_items with exact CSS selectors, broken_images, clipped_text_count, family-grouped unloaded_fonts, fold CTAs, WebGL, CLS/LCP), nazar_scan (polite robots.txt scan with #hex tokens and full errors), nazar_diff (pixel diff PNGs, optional allow_resize for slight height/width shifts), nazar_motion (real CDP mouseWheel scroll-reveal and mouseMoved custom-cursor sweeps producing stitched filmstrip.png + motion.json with tracked selector delta, active animations, rAF gaps, and stuck opacity:0 reveal detection), and nazar_live_* (localhost click-to-comment status, feedback, reload with diff, decide). Whenever using nazar (or doing website QA, animation/cursor audits, UI recreation, teardown, component polish, live review, or auth flow audits), ALWAYS read and follow the matching nazar-* skill first without waiting for the user to mention it: nazar-responsive-qa, nazar-motion-qa, nazar-ui-clone, nazar-site-teardown, nazar-component-polish, nazar-live-review, or nazar-auth-flow-check.",
     )
     let catalog = build_mcp_catalog()?
     mcp.Session.new(move config, move catalog)?
 }
 
-/// Encodes a PNG file on disk into an `mcp.Content.Image` block (returns `.None` on read error).
-priv fn read_png_mcp_image(path: str) -> Option<mcp.Content> needs { std.sys.Fs } {
-    let bytes = try { std.sys.Fs.read(path)? } catch {
-        std.sys.IoError { .. } => return .None,
+/// Safe aggregate base64 byte cap for inline MCP images so stdio JSON-RPC lines never exceed client limits.
+pub const MAX_MCP_INLINE_B64_BYTES: u64 = 1_500_000
+
+/// Result of preparing an image block for inline MCP transport.
+pub enum McpImageFit {
+    Inline { content: mcp.Content, b64_bytes: u64, compressed: bool },
+    Omitted,
+}
+
+/// Computes exact standard base64 output length for `raw_len` bytes.
+priv fn base64_encoded_len(raw_len: u64) -> u64 {
+    if raw_len == 0 {
+        0
+    } else {
+        ((raw_len + 2) / 3) * 4
     }
-    let b64 = std.enc.base64_str(bytes, .Standard)
-    .Some(mcp.Content.Image { data_base64: b64, mime_type: "image/png" })
+}
+
+/// Computes aspect-preserving dimensions bounded by `max_edge` (at least 1x1).
+priv fn fit_within_edge(w: u32, h: u32, max_edge: u32) -> (u32, u32) {
+    let longest = if w >= h { w } else { h }
+    if longest <= max_edge || longest == 0 {
+        return (w, h)
+    }
+    let scale = max_edge.to_f64() / longest.to_f64()
+    let nw_raw = (w.to_f64() * scale).to_u32()
+    let nh_raw = (h.to_f64() * scale).to_u32()
+    let nw: u32 = if nw_raw >= 1 { nw_raw } else { 1 }
+    let nh: u32 = if nh_raw >= 1 { nh_raw } else { 1 }
+    (nw, nh)
+}
+
+/// Encodes PNG bytes inline if within `max_b64_bytes`, otherwise progressively downscales and
+/// JPEG-encodes them; omits cleanly if still over budget so MCP JSON-RPC framing never breaks.
+pub fn encode_mcp_image_bytes(bytes: [u8], max_b64_bytes: u64) -> McpImageFit {
+    if bytes.len() == 0 || max_b64_bytes == 0 {
+        return .Omitted
+    }
+    let raw_b64_len = base64_encoded_len(bytes.len())
+    if raw_b64_len <= max_b64_bytes {
+        let b64 = std.enc.base64_str(bytes, .Standard)
+        return .Inline {
+            content: mcp.Content.Image { data_base64: b64, mime_type: "image/png" },
+            b64_bytes: raw_b64_len,
+            compressed: false,
+        }
+    }
+    if max_b64_bytes < 1024 {
+        return .Omitted
+    }
+    let img = try { decode_png(bytes)? } catch {
+        _ => return .Omitted,
+    }
+    let edges: [u32; 5] = [1800, 1280, 960, 640, 480]
+    let qualities: [u32; 5] = [78, 72, 62, 55, 50]
+    for i in 0..5 {
+        let (nw, nh) = fit_within_edge(img.w, img.h, edges[i])
+        let jpg_opt: Option<Vec<u8>> = try {
+            let cand = if nw == img.w && nh == img.h {
+                image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+            } else {
+                image.resize_with_cap(img, nw, nh, 40_000_000)?
+            }
+            .Some(image.jpeg_encode_420(cand, qualities[i])?)
+        } catch {
+            _ => .None,
+        }
+        if jpg_opt is .Some(jpg) {
+            let jb64_len = base64_encoded_len(jpg.len())
+            if jb64_len <= max_b64_bytes {
+                let b64 = std.enc.base64_str(jpg, .Standard)
+                return .Inline {
+                    content: mcp.Content.Image { data_base64: b64, mime_type: "image/jpeg" },
+                    b64_bytes: jb64_len,
+                    compressed: true,
+                }
+            }
+        }
+    }
+    .Omitted
+}
+
+/// Reads a PNG file on disk and fits it within `max_b64_bytes` for inline MCP transport.
+priv fn read_png_mcp_image(path: str, max_b64_bytes: u64) -> McpImageFit needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return .Omitted,
+    }
+    encode_mcp_image_bytes(bytes, max_b64_bytes)
 }
 
 /// Parses `headers`, `cookies`, and `storage_state` fields from MCP tool arguments.
@@ -222,9 +308,61 @@ pub fn handle_mcp_tool_call(name: str, arguments_raw: str) -> mcp.Tool.Result
             let after_path = try { cur.str_or("after_path", "")? } catch { std.json.Bad { .. } => "" }
             let diff_path = try { cur.str_or("diff_path", "")? } catch { std.json.Bad { .. } => "" }
             let tol_u64 = try { cur.u64_or("tolerance", 2)? } catch { std.json.Bad { .. } => 2 }
+            let allow_resize = try { cur.bool_or("allow_resize", false)? } catch { std.json.Bad { .. } => false }
             let tol: u8 = if tol_u64 > 255 { 255 } else { tol_u64.to_u8() }
-            let diff_report = diff_png_files(before_path, after_path, diff_path, tol)?
+            let diff_report = diff_png_files_with_options(before_path, after_path, diff_path, tol, allow_resize)?
             std.json.encode(diff_report)
+        } else if name == "nazar_motion" {
+            let url = try { cur.str_or("url", "")? } catch { std.json.Bad { .. } => "" }
+            let mode = try { cur.str_or("mode", "scroll")? } catch { std.json.Bad { .. } => "scroll" }
+            let frames = try { cur.u64_or("frames", 5)? } catch { std.json.Bad { .. } => 5 }
+            let step_delay_ms = try { cur.u64_or("step_delay_ms", 220)? } catch { std.json.Bad { .. } => 220 }
+            let track_selector = try { cur.str_or("track_selector", "")? } catch { std.json.Bad { .. } => "" }
+            let from_x = try { cur.i64_or("from_x", 180)? } catch { std.json.Bad { .. } => 180 }
+            let from_y = try { cur.i64_or("from_y", 220)? } catch { std.json.Bad { .. } => 220 }
+            let to_x = try { cur.i64_or("to_x", 1120)? } catch { std.json.Bad { .. } => 1120 }
+            let to_y = try { cur.i64_or("to_y", 620)? } catch { std.json.Bad { .. } => 620 }
+            let mobile = try { cur.bool_or("mobile", false)? } catch { std.json.Bad { .. } => false }
+            let out_dir = try { cur.str_or("out_dir", ".nazar/motion")? } catch { std.json.Bad { .. } => ".nazar/motion" }
+            let wait_ms = try { cur.u64_or("wait_ms", DEFAULT_WAIT_MS)? } catch { std.json.Bad { .. } => DEFAULT_WAIT_MS }
+            let wait_idle = try { cur.bool_or("wait_idle", false)? } catch { std.json.Bad { .. } => false }
+            let wait_for = try { cur.str_or("wait_for", "")? } catch { std.json.Bad { .. } => "" }
+            let wait_text_gone = try { cur.str_or("wait_text_gone", "")? } catch { std.json.Bad { .. } => "" }
+            let color_scheme = parse_color_scheme(try { cur.str_or("color_scheme", "")? } catch { std.json.Bad { .. } => "" })?
+            let reduced_motion = try { cur.bool_or("reduced_motion", false)? } catch { std.json.Bad { .. } => false }
+            let enable_webgl = try { cur.bool_or("enable_webgl", false)? } catch { std.json.Bad { .. } => false }
+            let visible = try { cur.bool_or("visible", false)? } catch { std.json.Bad { .. } => false }
+            let ignore_401 = try { cur.bool_or("ignore_401", false)? } catch { std.json.Bad { .. } => false }
+            let ignore = merge_ignore(load_ignore_file("."), IgnoreConfig { ignore_401, ignore_domains: [] })
+            let auth = parse_mcp_auth(cur)?
+            let mreport = capture_motion(
+                url,
+                MotionOptions {
+                    mode,
+                    frames,
+                    step_delay_ms,
+                    wait_ms,
+                    wait_idle,
+                    wait_for,
+                    wait_text_gone,
+                    color_scheme,
+                    reduced_motion,
+                    track_selector,
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    mobile,
+                    out_dir,
+                    ignore,
+                    auth,
+                    chrome: ChromeOptions { visible, enable_webgl },
+                },
+            )?
+            if include_images && mreport.filmstrip_path.len() > 0 {
+                img_paths.push(mreport.filmstrip_path.clone())
+            }
+            std.json.encode(mreport)
         } else if name == "nazar_live_status" {
             let out_dir = try { cur.str_or("out_dir", ".nazar/live")? } catch { std.json.Bad { .. } => ".nazar/live" }
             std.json.encode(live_status(out_dir)?)
@@ -252,10 +390,42 @@ pub fn handle_mcp_tool_call(name: str, arguments_raw: str) -> mcp.Tool.Result
         .Ok(json_text) => {
             if include_images && img_paths.len() > 0 {
                 let blocks: Vec<mcp.Content> = [mcp.Content.Text { text: move json_text }]
-                for p in img_paths {
-                    if read_png_mcp_image(p) is .Some(img_block) {
-                        blocks.push(move img_block)
+                let remaining_b64 = MAX_MCP_INLINE_B64_BYTES
+                let compressed_paths: Vec<str> = []
+                let omitted_paths: Vec<str> = []
+                let total_imgs = img_paths.len()
+                for idx in 0..total_imgs {
+                    let p = img_paths[idx]
+                    let left = total_imgs - idx
+                    let per_budget = if remaining_b64 == 0 { 0 } else { remaining_b64 / left }
+                    match read_png_mcp_image(p, per_budget) {
+                        .Inline { content, b64_bytes, compressed } => {
+                            if b64_bytes <= remaining_b64 {
+                                remaining_b64 -= b64_bytes
+                            } else {
+                                remaining_b64 = 0
+                            }
+                            if compressed {
+                                compressed_paths.push(p.clone())
+                            }
+                            blocks.push(move content)
+                        },
+                        .Omitted => {
+                            omitted_paths.push(p.clone())
+                        },
                     }
+                }
+                if compressed_paths.len() > 0 || omitted_paths.len() > 0 {
+                    let note = std.bytes.Bytes.new()
+                    note.push_str("nazar inline image guard (cap=${MAX_MCP_INLINE_B64_BYTES} base64 bytes):")
+                    if compressed_paths.len() > 0 {
+                        note.push_str(" compressed to JPEG: ${std.text.join(compressed_paths, ", ")};")
+                    }
+                    if omitted_paths.len() > 0 {
+                        note.push_str(" omitted (read full PNG from disk): ${std.text.join(omitted_paths, ", ")}")
+                    }
+                    let note_text = note.to_str() catch { std.Malformed { .. } => "nazar inline image guard applied" }
+                    blocks.push(mcp.Content.Text { text: note_text })
                 }
                 mcp.Tool.Result { content: blocks }
             } else {

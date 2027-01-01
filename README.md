@@ -55,8 +55,12 @@ Set up `nazar` from https://github.com/buildswithshariq/nazar:
 4. Register the built binary as a stdio MCP server named `nazar` with arg `mcp`:
    - For `agy` CLI: run `agy mcp add nazar <ABSOLUTE_PATH_TO_nazar> mcp` and verify with `agy mcp list`.
    - For other MCP clients: add `{"mcpServers":{"nazar":{"command":"<ABSOLUTE_PATH_TO_nazar>","args":["mcp"]}}}` to the MCP config.
-5. Verify the binary works by running `<ABSOLUTE_PATH_TO_nazar> help` and a quick check on a simple `data:text/html` URL with `--json`.
-6. Tell me the installed path and remind me to restart the agent session so the 8 `nazar_*` MCP tools load.
+5. Install the 6 bundled skills from `<REPO_DIR>/skills/` into your agent's global skills location so they stay active across all projects:
+   - For `agy` CLI: add `{"entries":[{"path":"<REPO_DIR>/skills"}]}` to `~/.gemini/config/skills.json` (merging with any existing entries), or copy the folders into `~/.gemini/config/skills/`.
+   - For Claude Code / Cursor / OpenCode: copy `<REPO_DIR>/skills/nazar-*` into `~/.claude/skills/`, `~/.cursor/skills/`, or your agent's skills directory.
+6. Whenever you use `nazar` (or do website QA, UI recreation, teardown, component polish, live review, or auth flow audits), ALWAYS read and follow the matching `nazar-*` skill (`nazar-responsive-qa`, `nazar-ui-clone`, `nazar-site-teardown`, `nazar-component-polish`, `nazar-live-review`, or `nazar-auth-flow-check`) automatically without waiting for me to mention the skill explicitly.
+7. Verify the binary works by running `<ABSOLUTE_PATH_TO_nazar> help` and a quick check on a simple `data:text/html` URL with `--json`.
+8. Tell me the installed path, confirm the 6 skills are registered, and remind me to restart the agent session so the 8 `nazar_*` MCP tools and skills load.
 ````
 
 ---
@@ -232,6 +236,31 @@ Pre-built release archives (`linux-x86_64`, `linux-arm64`, `macos-arm64` + `SHA2
 
 ---
 
+## Agent Skills (`skills/`)
+
+`nazar` ships 6 ready-to-use agent skills — see [`skills/README.md`](skills/README.md):
+
+| Skill | When to use |
+|---|---|
+| [`nazar-responsive-qa`](skills/nazar-responsive-qa/SKILL.md) | Zero-overflow Desktop, Tablet, Mobile, and Dark-Mode QA gate with pixel-diff verification |
+| [`nazar-ui-clone`](skills/nazar-ui-clone/SKILL.md) | Recreate a reference site's layout, palette, typography, and spacing faithfully (with original assets/copy) |
+| [`nazar-site-teardown`](skills/nazar-site-teardown/SKILL.md) | Structured 6-part visual, UX, design-system, accessibility, and runtime teardown |
+| [`nazar-component-polish`](skills/nazar-component-polish/SKILL.md) | Surgical single-component CSS iteration with `--selector` crops, computed styles, and pixel diffs |
+| [`nazar-live-review`](skills/nazar-live-review/SKILL.md) | Human-in-the-loop localhost click-to-comment loop (`live` → `feedback` → `reload` → `decide`) |
+| [`nazar-auth-flow-check`](skills/nazar-auth-flow-check/SKILL.md) | Authenticated dashboards, SPAs, modals, and interactive states without leaking secrets |
+
+Register them once in `agy` via `~/.gemini/config/skills.json`:
+
+```json
+{
+  "entries": [
+    { "path": "/path/to/nazar/skills" }
+  ]
+}
+```
+
+---
+
 ## Why Blood?
 
 - **Explicit capabilities & no unaudited TLS:** `package.blood` pins `toolchain: "0.0.27"` and declares minimal grants; CDP connects to loopback `ws://127.0.0.1` using `http.WsConn` with `tls.Disabled`.
@@ -256,4 +285,5 @@ Pre-built release archives (`linux-x86_64`, `linux-arm64`, `macos-arm64` + `SHA2
 - `scan.blood` — Polite same-domain crawler.
 - `mcp_server.blood` — Stdio MCP server (8 tools, inline PNG support).
 - `main.blood` — Unified CLI dispatcher.
-- `*_tests.blood` — 30 unit and real-Chromium end-to-end tests.
+- `skills/` — 6 agent runbook skills (`SKILL.md`) for QA, UI recreation, teardown, component polish, live review, and auth audits.
+- `*_tests.blood` — 35 unit and real-Chromium end-to-end tests.

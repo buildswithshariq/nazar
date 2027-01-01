@@ -58,7 +58,7 @@ pub fn build_mcp_catalog() -> mcp.Catalog fails { mcp.Error } {
 pub fn new_mcp_session() -> mcp.Session fails { mcp.Error } {
     let config = mcp.Session.Config.new("nazar", "0.3.0")
     config.instructions = .Some(
-        "Use nazar tools to visually inspect websites: nazar_capture (supports wait_idle, actions_json, viewports, enable_webgl, include_images), nazar_check (full console/network/iframe/overflow/a11y/contrast/font/fold/WebGL audit), nazar_scan (polite robots.txt scan with #hex colors and full errors), nazar_diff (pixel diff PNGs), and nazar_live_* (status, feedback, reload with visual diff, decide).",
+        "Use nazar tools to visually inspect websites: nazar_capture (supports wait_idle, color_scheme, reduced_motion, selector, auth headers/cookies/storage_state, actions_json, viewports, enable_webgl, include_images), nazar_check (full console/network/iframe/overflow/a11y/contrast/broken_images/clipped_text/font/fold/WebGL/CLS/LCP audit), nazar_scan (polite robots.txt scan with #hex colors and full errors), nazar_diff (pixel diff PNGs), and nazar_live_* (status, feedback, reload with visual diff, decide). Whenever using nazar (or doing website QA, teardown, UI recreation, component polish, live review, or auth flow audits), ALWAYS read and follow the matching nazar-* skill first without waiting for the user to mention it: nazar-responsive-qa, nazar-ui-clone, nazar-site-teardown, nazar-component-polish, nazar-live-review, or nazar-auth-flow-check.",
     )
     let catalog = build_mcp_catalog()?
     mcp.Session.new(move config, move catalog)?
